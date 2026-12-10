@@ -1,0 +1,312 @@
+import type {
+  AIAnalystMessage,
+  AnomalyRecord,
+  BackupRecord,
+  Dataset,
+  KPIGoal,
+  PlatformOverviewResponse,
+  PlatformUserDetailResponse,
+  RecommendationRecord,
+  WorkspaceBundle,
+  WorkspaceRole,
+} from '../types/datara';
+
+let inMemoryAuthToken: string | null = null;
+
+export function setAuthToken(token: string | null): void {
+  inMemoryAuthToken = token;
+}
+
+export function getAuthToken(): string | null {
+  return inMemoryAuthToken;
+}
+
+function formatApiError(rawError: unknown, status: number): string {
+  if (typeof rawError === 'string' && rawError.trim()) {
+    try {
+      const parsed = JSON.parse(rawError) as { error?: { message?: string; code?: number } };
+      if (parsed?.error?.message) {
+        return parsed.error.message;
+      }
+    } catch {
+      // plain string error
+    }
+    return rawError;
+  }
+  return `Request failed (${status})`;
+}
+
+async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'DataraClient',
+    ...((options.headers as Record<string, string>) ?? {}),
+  };
+  if (inMemoryAuthToken) {
+    headers.Authorization = `Bearer ${inMemoryAuthToken}`;
+  }
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 25000);
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      ...options,
+      headers,
+      credentials: 'include',
+      signal: options.signal ?? controller.signal,
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error('Request timed out. Please check your connection and retry.');
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timer);
+  }
+  const rawText = await res.text();
+  let data: unknown = {};
+  if (rawText.trim()) {
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      if (!res.ok) {
+        throw new Error(`Request failed (${res.status})`);
+      }
+      throw new Error('Server returned an unexpected non-JSON response.');
+    }
+  } else if (res.ok) {
+    throw new Error('Server returned an empty response.');
+  }
+  if (!res.ok) {
+    const errPayload = (data as { error?: unknown })?.error;
+    throw new Error(formatApiError(errPayload, res.status));
+  }
+  return data as T;
+}
+
+export const dataraApi = {
+  health: () =>
+    apiFetch<{
+      ok: boolean;
+      service: string;
+      uptimeSeconds: number;
+      encryptionAtRest: boolean;
+      otpEmailAvailable?: boolean;
+    }>('/api/health'),
+
+  bootstrap: () => apiFetch<WorkspaceBundle>('/api/bootstrap'),
+
+  enterDemo: async (plan?: 'Free' | 'Pro' | 'Business') => {
+    const res = await apiFetch<{ token: string; bundle: WorkspaceBundle }>('/api/auth/demo', {
+      method: 'POST',
+      body: JSON.stringify({ plan }),
+    });
+    setAuthToken(res.token);
+    return res.bundle;
+  },
+
+  register: async (payload: {
+    name: string;
+    email: string;
+    password: string;
+    roleTitle?: string;
+    plan?: 'Free' | 'Pro' | 'Business';
+    timezone?: string;
+  }) => {
+    const res = await apiFetch<{ token: string; bundle: WorkspaceBundle }>('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({
+        ...payload,
+        timezone: payload.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone ?? 'Asia/Kolkata',
+      }),
+    });
+    setAuthToken(res.token);
+    return res.bundle;
+  },
+
+  login: async (payload: { email: string; password: string; timezone?: string }) => {
+    const res = await apiFetch<{ token: string; bundle: WorkspaceBundle }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({
+        ...payload,
+        timezone: payload.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone ?? 'Asia/Kolkata',
+      }),
+    });
+    setAuthToken(res.token);
+    return res.bundle;
+  },
+
+  requestOtp: (email: string) =>
+    apiFetch<{ message: string; previewCode?: string }>('/api/auth/request-otp', {
+      method: 'POST',
+      body: JSON.stringify({ email }),
+    }),
+
+  verifyOtp: async (email: string, code: string) => {
+    const res = await apiFetch<{ token: string; bundle: WorkspaceBundle }>('/api/auth/verify-otp', {
+      method: 'POST',
+      body: JSON.stringify({
+        email,
+        code,
+        timezone: Intl.DateTimeFormat().resolvedOptions().timeZone ?? 'Asia/Kolkata',
+      }),
+    });
+    setAuthToken(res.token);
+    return res.bundle;
+  },
+
+  switchAccount: async (userId: string) => {
+    const res = await apiFetch<{ token: string; bundle: WorkspaceBundle }>('/api/auth/switch-account', {
+      method: 'POST',
+      body: JSON.stringify({ userId }),
+    });
+    setAuthToken(res.token);
+    return res.bundle;
+  },
+
+  logout: async () => {
+    await apiFetch('/api/auth/logout', { method: 'POST' });
+    setAuthToken(null);
+  },
+
+  updateProfile: (payload: Record<string, unknown>) =>
+    apiFetch<{ bundle: WorkspaceBundle }>('/api/user/profile', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }).then((r) => r.bundle),
+
+  createWorkspace: (payload: { name: string; description?: string; plan?: 'Free' | 'Pro' | 'Business' }) =>
+    apiFetch<{ bundle: WorkspaceBundle }>('/api/workspaces', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }).then((r) => r.bundle),
+
+  updateWorkspace: (workspaceId: string, payload: { name?: string; description?: string; plan?: 'Free' | 'Pro' | 'Business' }) =>
+    apiFetch<{ bundle: WorkspaceBundle }>(`/api/workspaces/${workspaceId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }).then((r) => r.bundle),
+
+  inviteMember: (workspaceId: string, payload: { email: string; role: WorkspaceRole }) =>
+    apiFetch<{ bundle: WorkspaceBundle }>(`/api/workspaces/${workspaceId}/invite`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }).then((r) => r.bundle),
+
+  acceptInvitation: (token: string) =>
+    apiFetch<{ bundle: WorkspaceBundle }>('/api/invitations/accept', {
+      method: 'POST',
+      body: JSON.stringify({ token }),
+    }).then((r) => r.bundle),
+
+  updateMemberRole: (workspaceId: string, memberId: string, role: WorkspaceRole) =>
+    apiFetch<{ bundle: WorkspaceBundle }>(`/api/workspaces/${workspaceId}/members/${memberId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ role }),
+    }).then((r) => r.bundle),
+
+  removeMember: (workspaceId: string, memberId: string) =>
+    apiFetch<{ bundle: WorkspaceBundle }>(`/api/workspaces/${workspaceId}/members/${memberId}`, {
+      method: 'DELETE',
+    }).then((r) => r.bundle),
+
+  createDataset: (dataset: Dataset) =>
+    apiFetch<{ bundle: WorkspaceBundle }>('/api/datasets', {
+      method: 'POST',
+      body: JSON.stringify({ dataset }),
+    }).then((r) => r.bundle),
+
+  updateDataset: (dataset: Dataset) =>
+    apiFetch<{ bundle: WorkspaceBundle }>(`/api/datasets/${dataset.id}`, {
+      method: 'PUT',
+      body: JSON.stringify({ dataset }),
+    }).then((r) => r.bundle),
+
+  deleteDataset: (datasetId: string) =>
+    apiFetch<{ bundle: WorkspaceBundle }>(`/api/datasets/${datasetId}`, {
+      method: 'DELETE',
+    }).then((r) => r.bundle),
+
+  syncWorkspace: (workspaceId: string, payload: Partial<WorkspaceBundle>) =>
+    apiFetch<{ bundle: WorkspaceBundle }>(`/api/workspace/${workspaceId}/sync`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }).then((r) => r.bundle),
+
+  askAnalyst: (payload: {
+    workspaceId: string;
+    datasetId: string;
+    question: string;
+    format: 'Quick Answer' | 'Analysis' | 'Deep Analysis';
+    history: { role: string; content: string }[];
+  }) =>
+    apiFetch<{ message: AIAnalystMessage; aiRequestsCount: number }>('/api/ai/analyst', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  explainAnomaly: (workspaceId: string, anomalyId: string) =>
+    apiFetch<{ explanation: string; aiRequestsCount: number }>('/api/ai/explain-anomaly', {
+      method: 'POST',
+      body: JSON.stringify({ workspaceId, anomalyId }),
+    }),
+
+  generateStory: (workspaceId: string, dashboardId: string, datasetId: string) =>
+    apiFetch<{ bundle: WorkspaceBundle }>('/api/ai/generate-story', {
+      method: 'POST',
+      body: JSON.stringify({ workspaceId, dashboardId, datasetId }),
+    }).then((r) => r.bundle),
+
+  fetchSharedDashboard: (token: string) =>
+    apiFetch<{
+      dashboard: WorkspaceBundle['dashboards'][0];
+      dataset: Dataset | null;
+      kpis: WorkspaceBundle['kpis'];
+      anomalies: AnomalyRecord[];
+      recommendations: RecommendationRecord[];
+      goals: KPIGoal[];
+    }>(`/api/shared/${encodeURIComponent(token)}`),
+
+  claimPlatformOwner: (setupKey?: string) =>
+    apiFetch<{ bundle: WorkspaceBundle }>('/api/platform-owner/claim', {
+      method: 'POST',
+      body: JSON.stringify({ setupKey }),
+    }).then((r) => r.bundle),
+
+  fetchAdminOverview: () => apiFetch<PlatformOverviewResponse>('/api/admin/overview'),
+
+  fetchAdminUserDetail: (userId: string) =>
+    apiFetch<PlatformUserDetailResponse>(`/api/admin/users/${encodeURIComponent(userId)}`),
+
+  inspectAdminDashboard: (dashboardId: string) =>
+    apiFetch<{
+      dashboard: WorkspaceBundle['dashboards'][0];
+      dataset: Dataset | null;
+      kpis: WorkspaceBundle['kpis'];
+      anomalies: AnomalyRecord[];
+      recommendations: RecommendationRecord[];
+      goals: KPIGoal[];
+      workspaceName: string;
+      ownerEmail: string;
+    }>(`/api/admin/dashboards/${encodeURIComponent(dashboardId)}`),
+
+  updateAdminUserStatus: (userId: string, status: 'Active' | 'Suspended') =>
+    apiFetch<{ ok: true; status: 'Active' | 'Suspended' }>(`/api/admin/users/${encodeURIComponent(userId)}/status`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status }),
+    }),
+
+  createAdminBackup: () =>
+    apiFetch<{ backup: BackupRecord }>('/api/admin/backups', { method: 'POST' }).then((r) => r.backup),
+
+  verifyAdminBackup: (backupId: string) =>
+    apiFetch<{ valid: boolean; checksumVerified: boolean; record: BackupRecord }>(
+      `/api/admin/backups/${encodeURIComponent(backupId)}/verify`,
+      { method: 'POST' }
+    ),
+
+  restoreAdminBackup: (backupId: string) =>
+    apiFetch<{ ok: true; restored: BackupRecord }>(`/api/admin/backups/${encodeURIComponent(backupId)}/restore`, {
+      method: 'POST',
+    }),
+};

@@ -1,0 +1,614 @@
+// FILE: src/pages/Dashboard.tsx
+import { AppShell } from "@/components/AppShell";
+import { CleaningReview } from "@/components/CleaningReview";
+import { JsonPreview, SheetPicker } from "@/components/ImportCenter";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { Input } from "@/components/ui/input";
+import { AcceptInvitations } from "@/components/AcceptInvitations";
+import { WorkspaceInvitationsBanner } from "@/components/WorkspaceInvitationsBanner";
+import { useWorkspace } from "@/hooks/use-workspace";
+import { api } from "@/convex/_generated/api";
+import type { Id } from "@/convex/_generated/dataModel";
+import { useAuth } from "@/hooks/use-auth";
+import { useVersionCounts, VersionBadge } from "@/hooks/use-version-counts";
+import { useUploader } from "@/hooks/use-uploader";
+import { IMPORT_EXTENSIONS } from "@/lib/analytics/io";
+import { analyzeTypedTable, applyCleaning } from "@/lib/analytics";
+import type { CleaningDecision } from "@/lib/analytics/clean";
+import { ExportDialog } from "@/components/ExportCenter";
+import { formatTypedRows } from "@/lib/analytics/io";
+import type { AnalysisResult, ColumnMeta, Kpi, TypedRow } from "@/lib/analytics/types";
+import { useMutation, useQuery } from "convex/react";
+import { motion } from "framer-motion";
+import {
+  BarChart3,
+  Database,
+  Download,
+  FileSpreadsheet,
+  FileText,
+  Globe,
+  MessageCircleQuestion,
+  MoreHorizontal,
+  Pencil,
+  ShieldCheck,
+  Trash2,
+  UploadCloud,
+} from "lucide-react";
+import { useCallback, useMemo, useRef, useState } from "react";
+import { Link, useNavigate } from "react-router";
+import { toast } from "sonner";
+
+interface DatasetCardInfo {
+  _id: Id<"datasets">;
+  name: string;
+  fileName: string;
+  columns: ColumnMeta[];
+  rows: TypedRow[];
+  result: AnalysisResult;
+  shareToken?: string;
+}
+
+const QUICK_ACTIONS = [
+  { id: "upload", label: "Import dataset", icon: UploadCloud, hint: "CSV, Excel or JSON" },
+  { id: "analyze", label: "Analyze dataset", icon: Database, hint: "Open your latest data" },
+  { id: "dashboard", label: "Create dashboard", icon: BarChart3, hint: "Auto-built from KPIs" },
+  { id: "report", label: "Generate report", icon: FileText, hint: "Structured summary" },
+  { id: "chat", label: "Chat with data", icon: MessageCircleQuestion, hint: "Ask anything" },
+] as const;
+
+// Presentation only: staggered entrance used by the stats, actions and dataset grids.
+const staggerParent = {
+  hidden: {},
+  show: { transition: { staggerChildren: 0.06 } },
+};
+const staggerChild = {
+  hidden: { opacity: 0, y: 12 },
+  show: { opacity: 1, y: 0, transition: { duration: 0.45, ease: "easeOut" as const } },
+};
+
+export default function Dashboard() {
+  const { user } = useAuth();
+  // Feature #14: workspace context — dataset list + new uploads are scoped
+  // to the active workspace (membership re-validated server-side).
+  const { activeWorkspaceId } = useWorkspace();
+  const datasets = useQuery(
+    api.datasets.list,
+    activeWorkspaceId ? { workspaceId: activeWorkspaceId } : "skip",
+  ) as DatasetCardInfo[] | undefined;
+  // Feature #12: saved widget layouts mark dashboards as customized. (kept for context)
+  const versionCounts = useVersionCounts();
+  const navigate = useNavigate();
+  const uploader = useUploader();
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [saving, setSaving] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
+  const removeDataset = useMutation(api.datasets.remove);
+  const saveDataset = useMutation(api.datasets.save);
+  const renameDataset = useMutation(api.datasets.rename);
+
+  // Rename / delete targets
+  const [renaming, setRenaming] = useState<DatasetCardInfo | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [deleting, setDeleting] = useState<DatasetCardInfo | null>(null);
+  // Feature #13: dataset-level export target (rows built once per target)
+  const [exportingDataset, setExportingDataset] = useState<DatasetCardInfo | null>(null);
+  const [exportingKpis, setExportingKpis] = useState<DatasetCardInfo | null>(null);
+  const exportDatasetRows = useMemo(() => {
+    if (!exportingDataset) return [];
+    return formatTypedRows(exportingDataset.columns, exportingDataset.rows);
+  }, [exportingDataset]);
+  const exportDatasetHeaders = useMemo(() => {
+    if (!exportingDataset) return [];
+    return exportingDataset.columns.map((c) => c.name);
+  }, [exportingDataset]);
+
+  const confirmCleaning = useCallback(
+    async (decisions: CleaningDecision, name: string) => {
+      if (!uploader.raw) return;
+      setSaving(true);
+      try {
+        const cleaned = applyCleaning(uploader.raw, decisions);
+        if (cleaned.rows.length === 0) {
+          toast.error("No usable rows remained after cleaning");
+          setSaving(false);
+          return;
+        }
+        const result = analyzeTypedTable({
+          rows: cleaned.rows,
+          columns: cleaned.columns,
+          rawRows: uploader.raw.rows.length,
+          name,
+          fileName: uploader.raw.fileName,
+          cleaning: cleaned.log,
+        });
+        const id = await saveDataset({
+          name,
+          fileName: uploader.raw.fileName,
+          columns: cleaned.columns,
+          rows: cleaned.rows,
+          droppedColumns: [],
+          truncated: uploader.raw.truncated,
+          result,
+          workspaceId: activeWorkspaceId ?? undefined,
+        });
+        toast.success(`“${name}” is ready`);
+        uploader.reset();
+        navigate(`/d/${id}`);
+      } catch (err) {
+        console.error(err);
+        toast.error("Analysis failed — please check the file and try again");
+      } finally {
+        setSaving(false);
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [uploader.raw, saveDataset, navigate],
+  );
+
+  const triggerUpload = () => fileInput.current?.click();
+
+  const quickAction = (id: string) => {
+    if (id === "upload") return triggerUpload();
+    const latest = datasets?.[0];
+    if (!latest) {
+      toast.info("Upload a dataset first — everything else follows from there");
+      return triggerUpload();
+    }
+    if (id === "analyze" || id === "dashboard") navigate(`/d/${latest._id}`);
+    else if (id === "report") navigate(`/d/${latest._id}#data`);
+    else if (id === "chat") navigate(`/d/${latest._id}#chat`);
+  };
+
+  // Workspace-level stats (computed from the user's datasets — presentation only)
+  const stats = datasets
+    ? {
+        count: datasets.length,
+        rows: datasets.reduce((a, d) => a + d.result.meta.rows, 0),
+        avgScore: datasets.length
+          ? Math.round(datasets.reduce((a, d) => a + d.result.quality.score, 0) / datasets.length)
+          : 0,
+        shared: datasets.filter((d) => d.shareToken).length,
+      }
+    : null;
+
+  return (
+    <AppShell>
+      {/* Hidden input for the Upload quick action */}
+      <input
+        ref={fileInput}
+        type="file"
+        accept={IMPORT_EXTENSIONS.join(",")}
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) void uploader.upload(f);
+          e.target.value = "";
+        }}
+      />
+
+      {/* Header */}
+      <motion.div
+        initial={{ opacity: 0, y: 10 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.5, ease: "easeOut" }}
+        className="flex flex-wrap items-end justify-between gap-4"
+      >
+        <div>
+          <p className="text-[10px] font-semibold uppercase tracking-[0.22em] text-primary">
+            Data laboratory
+          </p>
+          <h1 className="font-display mt-1 text-3xl leading-tight tracking-tight sm:text-4xl">
+            Welcome{user?.name ? `, ${user.name}` : ""} — <em className="text-brass">let’s dig in</em>
+          </h1>
+          <p className="mt-2 max-w-xl text-sm leading-6 text-muted-foreground">
+            Drop a file and Datara profiles it, cleans it and assembles a live dashboard — KPIs,
+            charts, insights, forecasts and a Q&amp;A engine included.
+          </p>
+        </div>
+      </motion.div>
+
+      {/* Stats band */}
+      <motion.div
+        variants={staggerParent}
+        initial="hidden"
+        animate="show"
+        className="mt-6 grid grid-cols-2 gap-3 lg:grid-cols-4"
+      >
+        {stats === null
+          ? [0, 1, 2, 3].map((i) => (
+              <Card key={i} className="animate-pulse py-4">
+                <CardContent className="px-4" />
+              </Card>
+            ))
+          : (
+              [
+                { label: "Datasets", value: stats.count.toLocaleString(), icon: Database },
+                { label: "Rows analyzed", value: stats.rows.toLocaleString(), icon: FileSpreadsheet },
+                { label: "Avg quality", value: `${stats.avgScore}/100`, icon: ShieldCheck },
+                { label: "Shared dashboards", value: stats.shared.toLocaleString(), icon: Globe },
+              ] as const
+            ).map((s) => (
+              <motion.div key={s.label} variants={staggerChild}>
+                <Card className="gap-2 py-4 transition-all duration-200 hover:-translate-y-0.5 hover:border-brass/35">
+                  <CardContent className="px-4">
+                    <p className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+                      <s.icon className="size-3.5 text-primary" /> {s.label}
+                    </p>
+                    <p className="mt-1 text-xl font-bold tabular-nums tracking-tight">{s.value}</p>
+                  </CardContent>
+                </Card>
+              </motion.div>
+            ))}
+      </motion.div>
+
+      {/* Feature #10: pending collaboration invitations */}
+      <AcceptInvitations />
+      <WorkspaceInvitationsBanner />
+
+      {/* Quick actions */}
+      <motion.div
+        variants={staggerParent}
+        initial="hidden"
+        animate="show"
+        className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5"
+      >
+        {QUICK_ACTIONS.map((a) => (
+          <motion.button
+            key={a.id}
+            variants={staggerChild}
+            whileTap={{ scale: 0.97 }}
+            onClick={() => quickAction(a.id)}
+            className="glass-panel group flex flex-col items-start gap-2 rounded-xl px-4 py-3.5 text-left transition-colors duration-200 hover:border-brass/40 hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none"
+          >
+            <span className="flex size-8 items-center justify-center rounded-lg bg-primary/12 text-primary transition-transform duration-200 group-hover:scale-110">
+              <a.icon className="size-4" />
+            </span>
+            <span>
+              <span className="block text-[13px] font-semibold">{a.label}</span>
+              <span className="block text-[11px] text-muted-foreground">{a.hint}</span>
+            </span>
+          </motion.button>
+        ))}
+      </motion.div>
+
+      {/* Upload zone */}
+      <motion.label
+        animate={{ scale: isDragging ? 1.01 : 1 }}
+        transition={{ duration: 0.2, ease: "easeOut" }}
+        className={`group mt-4 flex cursor-pointer flex-col items-center justify-center gap-2 rounded-2xl border border-dashed px-6 py-10 text-center backdrop-blur-md transition-colors duration-200 focus-within:border-brass/60 focus-within:outline-none ${
+          isDragging
+            ? "border-brass/70 bg-primary/10"
+            : "border-brass/30 bg-card/35 hover:border-brass/60 hover:bg-primary/6"
+        }`}
+        onDragOver={(e) => {
+          e.preventDefault();
+          setIsDragging(true);
+        }}
+        onDragLeave={() => setIsDragging(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setIsDragging(false);
+          const f = e.dataTransfer.files?.[0];
+          if (f) void uploader.upload(f);
+        }}
+      >
+        <input
+          type="file"
+          accept={IMPORT_EXTENSIONS.join(",")}
+          className="hidden"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            if (f) void uploader.upload(f);
+            e.target.value = "";
+          }}
+        />
+        {uploader.busy ? (
+          <>
+            <UploadCloud className="size-8 animate-pulse text-primary" />
+            <p className="text-sm font-medium">Reading file…</p>
+            <p className="text-xs text-muted-foreground">Profiling columns and planning the clean</p>
+          </>
+        ) : (
+          <>
+            <div className="glow-brass flex size-12 items-center justify-center rounded-xl bg-primary/15 text-primary transition-transform duration-200 group-hover:scale-105">
+              <UploadCloud className="size-5" />
+            </div>
+            <p className="text-sm font-medium">
+              {isDragging ? (
+                <span className="text-brass">Release to upload</span>
+              ) : (
+                <>
+                  Drop a file here, or <span className="text-brass underline underline-offset-4">browse</span>
+                </>
+              )}
+            </p>
+            <p className="text-xs text-muted-foreground">CSV, TSV, Excel or JSON · up to 250k rows · processed locally</p>
+          </>
+        )}
+      </motion.label>
+      {uploader.error && (
+        <p className="mt-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+          {uploader.error}
+        </p>
+      )}
+
+      {/* Datasets */}
+      <div id="datasets" className="mt-8 scroll-mt-24">
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-semibold tracking-tight">
+            Datasets{" "}
+            <span className="ml-1 rounded-full bg-muted px-2 py-0.5 font-mono text-[10px] text-muted-foreground">
+              {datasets ? datasets.length : "…"}
+            </span>
+          </h2>
+        </div>
+
+        {datasets === undefined ? (
+          <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {[0, 1, 2].map((i) => (
+              <Card key={i} className="h-40 animate-pulse" />
+            ))}
+          </div>
+        ) : datasets.length === 0 ? (
+          <Card className="mt-4 border-dashed border-brass/25 bg-card/40">
+            <CardContent className="flex flex-col items-center gap-2 py-12 text-center">
+              <div className="flex size-11 items-center justify-center rounded-xl bg-primary/12 text-primary">
+                <Database className="size-5" />
+              </div>
+              <p className="text-sm font-semibold">No datasets yet</p>
+              <p className="max-w-sm text-xs leading-5 text-muted-foreground">
+                Upload your first dataset to begin analysis. Cleaning, KPIs, charts, forecasts and
+                the Q&amp;A engine run automatically.
+              </p>
+            </CardContent>
+          </Card>
+        ) : (
+          <motion.div
+            variants={staggerParent}
+            initial="hidden"
+            animate="show"
+            className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3"
+          >
+            {datasets.map((d) => (
+              <motion.div key={d._id} variants={staggerChild} className="h-full">
+                <Card className="group h-full gap-3 py-5 transition-all duration-200 hover:-translate-y-0.5 hover:border-brass/40 hover:shadow-[0_24px_70px_-30px_rgba(0,0,0,0.75)]">
+                  <div className="flex items-start justify-between gap-2 px-5">
+                    <Link to={`/d/${d._id}`} className="min-w-0 flex-1 rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring/50">
+                      <p className="min-w-0 truncate text-sm font-semibold tracking-tight transition-colors group-hover:text-brass" title={d.name}>
+                        {d.name}
+                      </p>
+                      <p className="mt-0.5 flex items-center gap-1 text-[11px] text-muted-foreground">
+                        <FileSpreadsheet className="size-3 shrink-0" />
+                        <span className="truncate">{d.fileName}</span>
+                      </p>
+                    </Link>
+                    <DropdownMenu>
+                      <DropdownMenuTrigger asChild>
+                        <Button variant="ghost" size="icon-sm" className="-mr-1.5 -mt-1 shrink-0 text-muted-foreground" aria-label={`Actions for ${d.name}`}>
+                          <MoreHorizontal className="size-4" />
+                        </Button>
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="end" className="w-40">
+                        <DropdownMenuItem onClick={() => navigate(`/d/${d._id}`)}>
+                          <BarChart3 className="size-3.5" /> Open dashboard
+                        </DropdownMenuItem>
+                        <DropdownMenuItem onClick={() => setExportingDataset(d)}>
+                          <Download className="size-3.5" /> Export dataset
+                        </DropdownMenuItem>
+                        <DropdownMenuItem onClick={() => setExportingKpis(d)}>
+                          <BarChart3 className="size-3.5" /> Export KPI data
+                        </DropdownMenuItem>
+                        <DropdownMenuItem
+                          onClick={() => {
+                            setRenaming(d);
+                            setRenameDraft(d.name);
+                          }}
+                        >
+                          <Pencil className="size-3.5" /> Rename
+                        </DropdownMenuItem>
+                        <DropdownMenuSeparator />
+                        <DropdownMenuItem variant="destructive" onClick={() => setDeleting(d)}>
+                          <Trash2 className="size-3.5" /> Delete
+                        </DropdownMenuItem>
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  </div>
+
+                  <Link to={`/d/${d._id}`} className="px-5 rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring/50">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+                      <span className="tabular-nums">{d.result.meta.rows.toLocaleString()} rows</span>
+                      <span className="tabular-nums">{d.result.meta.columns} cols</span>
+                      <span className="inline-flex items-center gap-1 font-medium text-mint">
+                        <ShieldCheck className="size-3" /> {d.result.quality.score}/100
+                      </span>
+                      {d.shareToken && (
+                        <Badge variant="secondary" className="gap-1 px-1.5 py-0 text-[9px]">
+                          <Globe className="size-2.5" /> shared
+                        </Badge>
+                      )}
+                    </div>
+                    <p className="mt-1 text-[10px] text-muted-foreground/70">
+                      Imported {new Date(d.result.meta.createdAt).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}
+                      <VersionBadge datasetId={d._id} counts={versionCounts} />
+                    </p>
+                    {d.result.timeContext && (
+                      <p className="mt-1.5 truncate font-mono text-[10px] text-muted-foreground/80">
+                        {d.result.timeContext.startLabel} → {d.result.timeContext.endLabel}
+                      </p>
+                    )}
+                  </Link>
+                </Card>
+              </motion.div>
+            ))}
+          </motion.div>
+        )}
+      </div>
+
+      {/* Rename dialog */}
+      <Dialog open={renaming !== null} onOpenChange={(o) => !o && setRenaming(null)}>
+        <DialogContent className="sm:max-w-sm">
+          <DialogHeader>
+            <DialogTitle>Rename dataset</DialogTitle>
+            <DialogDescription>This name appears across dashboards, reports and share links.</DialogDescription>
+          </DialogHeader>
+          <Input
+            autoFocus
+            value={renameDraft}
+            onChange={(e) => setRenameDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && renaming && renameDraft.trim()) {
+                renameDataset({ id: renaming._id, name: renameDraft.trim() })
+                  .then(() => toast.success("Dataset renamed"))
+                  .catch((err) =>
+                    toast.error(
+                      err instanceof Error ? err.message : "Could not rename dataset",
+                    ),
+                  );
+                setRenaming(null);
+              }
+            }}
+            placeholder="Dataset name"
+          />
+          <DialogFooter>
+            <Button variant="ghost" onClick={() => setRenaming(null)}>
+              Cancel
+            </Button>
+            <Button
+              disabled={!renameDraft.trim()}
+              onClick={() => {
+                if (renaming && renameDraft.trim()) {
+                  renameDataset({ id: renaming._id, name: renameDraft.trim() })
+                    .then(() => toast.success("Dataset renamed"))
+                    .catch((err) =>
+                      toast.error(
+                        err instanceof Error ? err.message : "Could not rename dataset",
+                      ),
+                    );
+                  setRenaming(null);
+                }
+              }}
+            >
+              <Pencil className="size-3.5" /> Save name
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Cleaning review modal — the “Review & Clean” step (requirement 8) */}
+      <CleaningReview
+        open={uploader.raw !== null}
+        fileName={uploader.file?.name ?? ""}
+        raw={uploader.raw}
+        report={uploader.report}
+        busy={saving || uploader.busy}
+        onConfirm={confirmCleaning}
+        onCancel={() => uploader.reset()}
+      />
+
+      {/* Feature #13: multi-sheet Excel picker + JSON preview */}
+      {uploader.sheets && (
+        <SheetPicker
+          sheets={uploader.sheets}
+          fileName={uploader.file?.name ?? ""}
+          busy={uploader.busy}
+          onSelect={(name) => void uploader.selectSheet(name)}
+          onCancel={() => uploader.reset()}
+        />
+      )}
+      {uploader.pendingJson && !uploader.raw && (
+        <JsonPreview
+          header={uploader.pendingJson.header}
+          rows={uploader.pendingJson.rows}
+          fileName={uploader.pendingJson.fileName}
+          busy={saving}
+          onConfirm={() => uploader.confirmJson()}
+          onCancel={() => uploader.reset()}
+        />
+      )}
+
+      {/* Feature #13: cleaned-dataset export from the card menu */}
+      {exportingDataset && (
+        <ExportDialog
+          open
+          onOpenChange={(o) => !o && setExportingDataset(null)}
+          target={{
+            target: {
+              kind: "dataset",
+              columns: exportDatasetHeaders,
+              rows: exportDatasetRows,
+            },
+            title: "Export dataset",
+            datasetName: exportingDataset.name,
+          }}
+          result={exportingDataset.result}
+          kpis={(exportingDataset.result.kpis ?? []) as Kpi[]}
+        />
+      )}
+
+      {/* Feature #13: KPI export from the card menu */}
+      {exportingKpis && (
+        <ExportDialog
+          open
+          onOpenChange={(o) => !o && setExportingKpis(null)}
+          target={{
+            target: { kind: "kpi" },
+            title: "Export KPI data",
+            datasetName: exportingKpis.name,
+          }}
+          result={exportingKpis.result}
+          kpis={(exportingKpis.result.kpis ?? []) as Kpi[]}
+        />
+      )}
+
+      {/* Delete confirmation */}
+      <Dialog open={deleting !== null} onOpenChange={(o) => !o && setDeleting(null)}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Delete “{deleting?.name}”?</DialogTitle>
+            <DialogDescription>
+              This permanently removes the dataset, its dashboard and any share link. This cannot be
+              undone.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="ghost" onClick={() => setDeleting(null)}>
+              Cancel
+            </Button>
+            <Button
+              variant="destructive"
+              onClick={async () => {
+                if (!deleting) return;
+                try {
+                  await removeDataset({ id: deleting._id });
+                  toast.success("Dataset deleted");
+                } catch {
+                  toast.error("Could not delete this dataset");
+                }
+                setDeleting(null);
+              }}
+            >
+              <Trash2 className="size-3.5" /> Delete dataset
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </AppShell>
+  );
+}

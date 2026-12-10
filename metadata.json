@@ -1,0 +1,6 @@
+{
+  "name": "Datara",
+  "description": "AI-assisted business intelligence and deterministic data analytics platform for profiling, cleaning, KPIs, dashboards, forecasting, and executive reporting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

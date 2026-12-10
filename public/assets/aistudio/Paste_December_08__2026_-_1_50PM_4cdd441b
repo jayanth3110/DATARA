@@ -1,0 +1,1078 @@
+# Datara UI refresh: apply to existing files
+
+## Context
+Datara is a React 19 + TypeScript + Vite + Tailwind CSS 4 app. It uses shadcn/ui components, lucide-react icons, framer-motion, react-router and Convex. The theme is a brass-and-glass dark design, defined in src/index.css.
+
+## Rules (follow exactly)
+1. Change presentation only: layout, classes, animation and markup structure.
+2. Keep every import path, export name, prop name and prop type exactly as they are.
+3. Do not change any Convex hook calls, data flow, analytics code or routing logic.
+4. Do not add new npm packages. Use only what the project already has: framer-motion, lucide-react, recharts, react-router, shadcn/ui and Tailwind.
+5. Do not change src/index.css or any theme tokens.
+6. Respect prefers-reduced-motion. framer-motion handles this for the motion components used here.
+
+## Files in this batch
+Replace each file below with the exact content given. Do not touch any other file.
+1. src/pages/Landing.tsx
+2. src/components/AppShell.tsx
+3. src/components/KpiCards.tsx
+4. src/components/ChartCard.tsx
+
+Not in this batch, so leave unchanged: Dashboard page, WidgetGrid, WidgetRenderer, DatasetView, Auth, all dialogs and other components.
+
+After applying the files, run the TypeScript build and fix only errors that come from these four files.
+
+---
+
+## FILE 1: src/pages/Landing.tsx
+
+```tsx
+import { useEffect, useState } from "react";
+import { DataraLogo } from "@/components/brand/DataraLogo";
+import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
+import { useAuth } from "@/hooks/use-auth";
+import { motion } from "framer-motion";
+import {
+  ArrowRight,
+  BarChart3,
+  Database,
+  FileSpreadsheet,
+  LineChart,
+  MessageCircleQuestion,
+  ShieldCheck,
+  Sparkles,
+  TrendingUp,
+  WandSparkles,
+  Zap,
+} from "lucide-react";
+import { Link } from "react-router";
+
+const fadeUp = {
+  initial: { opacity: 0, y: 18 },
+  whileInView: { opacity: 1, y: 0 },
+  viewport: { once: true, margin: "-60px" },
+  transition: { duration: 0.5, ease: "easeOut" as const },
+};
+
+// Eased count-up from 0 to `target`. Shows the final value immediately
+// when the visitor prefers reduced motion.
+function useCountUp(target: number, durationMs = 1100, delayMs = 400) {
+  const [value, setValue] = useState(0);
+
+  useEffect(() => {
+    const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    if (reduce) {
+      setValue(target);
+      return;
+    }
+    let frame = 0;
+    const timer = window.setTimeout(() => {
+      const start = performance.now();
+      const tick = (now: number) => {
+        const t = Math.min(1, (now - start) / durationMs);
+        setValue(target * (1 - Math.pow(1 - t, 3)));
+        if (t < 1) frame = requestAnimationFrame(tick);
+      };
+      frame = requestAnimationFrame(tick);
+    }, delayMs);
+    return () => {
+      window.clearTimeout(timer);
+      cancelAnimationFrame(frame);
+    };
+  }, [target, durationMs, delayMs]);
+
+  return value;
+}
+
+const previewKpis = [
+  { label: "Total revenue", target: 2.4, format: (n: number) => `$${n.toFixed(1)}M`, delta: "+12.4%" },
+  { label: "Orders", target: 18392, format: (n: number) => Math.round(n).toLocaleString(), delta: "+3.1%" },
+  { label: "Avg order", target: 131, format: (n: number) => `$${Math.round(n)}`, delta: "+8.9%" },
+  { label: "Quality", target: 96, format: (n: number) => `A · ${Math.round(n)}/100`, delta: "cleaned" },
+];
+
+function KpiValue({
+  target,
+  format,
+  delay,
+}: {
+  target: number;
+  format: (n: number) => string;
+  delay: number;
+}) {
+  const v = useCountUp(target, 1100, delay);
+  return <p className="mt-0.5 text-lg font-bold tabular-nums">{format(v)}</p>;
+}
+
+export default function Landing() {
+  const { isAuthenticated } = useAuth();
+
+  return (
+    <div className="relative min-h-screen overflow-x-clip">
+      {/* ambient background */}
+      <div aria-hidden className="pointer-events-none absolute inset-0">
+        <div className="absolute -top-40 left-1/2 h-[480px] w-[820px] -translate-x-1/2 rounded-full bg-brass/12 blur-[140px]" />
+        <div className="absolute right-[-120px] top-[420px] h-[360px] w-[360px] rounded-full bg-mint/8 blur-[120px]" />
+        <div className="absolute left-[-140px] top-[860px] h-[320px] w-[320px] rounded-full bg-brass-deep/10 blur-[120px]" />
+      </div>
+
+      {/* Nav */}
+      <header className="relative z-10">
+        <div className="mx-auto flex h-16 w-full max-w-6xl items-center gap-3 px-4 sm:px-6">
+          <Link to="/" aria-label="Datara home" className="flex items-center">
+            <DataraLogo className="h-7 w-auto" />
+          </Link>
+          <nav className="ml-8 hidden items-center gap-6 text-sm text-muted-foreground md:flex">
+            <a href="#features" className="transition-colors hover:text-foreground">Features</a>
+            <a href="#workflow" className="transition-colors hover:text-foreground">How it works</a>
+            <a href="#who" className="transition-colors hover:text-foreground">Who it's for</a>
+          </nav>
+          <div className="ml-auto flex items-center gap-2">
+            {isAuthenticated ? (
+              <Button size="sm" className="h-9 rounded-lg text-xs font-semibold" asChild>
+                <Link to="/dashboard">
+                  Open workspace <ArrowRight className="size-3.5" />
+                </Link>
+              </Button>
+            ) : (
+              <>
+                <Button variant="ghost" size="sm" className="h-9 rounded-lg text-xs" asChild>
+                  <Link to="/auth">Sign in</Link>
+                </Button>
+                <Button size="sm" className="glow-brass h-9 rounded-lg text-xs font-semibold" asChild>
+                  <Link to="/auth">Start free <ArrowRight className="size-3.5" /></Link>
+                </Button>
+              </>
+            )}
+          </div>
+        </div>
+      </header>
+
+      {/* Hero */}
+      <section className="relative z-10 mx-auto w-full max-w-6xl px-4 pb-16 pt-16 text-center sm:px-6 sm:pt-24">
+        <motion.div initial={{ opacity: 0, y: 16 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.55 }}>
+          <Badge variant="secondary" className="mb-5 gap-1.5 rounded-full border-primary/30 bg-primary/10 px-3 py-1 text-xs text-primary">
+            <Zap className="size-3" /> CSV / Excel → live dashboard in seconds
+          </Badge>
+          <h1 className="font-display mx-auto max-w-3xl text-balance text-5xl leading-[1.04] tracking-tight sm:text-7xl">
+            Turn raw spreadsheets into{" "}
+            <em className="text-brass">answers, not busywork</em>
+          </h1>
+          <p className="mx-auto mt-5 max-w-2xl text-pretty text-base leading-7 text-muted-foreground sm:text-lg">
+            Upload a dataset and Datara profiles it, cleans it, detects every column type, and
+            generates KPIs, charts, insights, forecasts and a written report — with an ask-anything
+            panel on top. Deterministic math, zero modeling required.
+          </p>
+          <div className="mt-8 flex flex-wrap items-center justify-center gap-3">
+            <Button size="lg" className="glow-brass h-11 rounded-xl px-6 text-sm font-semibold" asChild>
+              <Link to="/auth">
+                Analyze my data <ArrowRight className="size-4" />
+              </Link>
+            </Button>
+            <Button variant="outline" size="lg" className="h-11 rounded-xl px-6 text-sm" asChild>
+              <a href="#workflow">See how it works</a>
+            </Button>
+          </div>
+          <p className="mt-4 text-xs text-muted-foreground">
+            Free to start · no credit card · works with CSV, TSV &amp; Excel
+          </p>
+        </motion.div>
+
+        {/* Dashboard preview */}
+        <motion.div
+          initial={{ opacity: 0, y: 40 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.7, delay: 0.15 }}
+          className="relative mx-auto mt-14 max-w-4xl"
+        >
+          <div className="rounded-2xl border bg-card/80 p-2 shadow-2xl shadow-primary/10 backdrop-blur">
+            <div className="rounded-xl border bg-background/90 p-4 sm:p-6">
+              <div className="flex items-center gap-2">
+                <span className="size-2.5 rounded-full bg-rose-400/70" />
+                <span className="size-2.5 rounded-full bg-amber-400/70" />
+                <span className="size-2.5 rounded-full bg-mint/70" />
+                <span className="ml-3 rounded-md bg-muted px-2 py-0.5 font-mono text-[10px] text-muted-foreground">
+                  sales_2024.csv → auto dashboard
+                </span>
+              </div>
+              <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+                {previewKpis.map((k, i) => (
+                  <div key={k.label} className="rounded-xl border bg-card p-3 text-left">
+                    <p className="text-[10px] font-medium text-muted-foreground">{k.label}</p>
+                    <KpiValue target={k.target} format={k.format} delay={400 + i * 120} />
+                    <p className="text-[10px] font-medium text-mint">{k.delta}</p>
+                  </div>
+                ))}
+              </div>
+              <div className="mt-3 grid grid-cols-5 gap-3">
+                <div className="col-span-3 rounded-xl border bg-card p-3">
+                  <div className="flex h-32 items-end gap-1.5">
+                    {[35, 48, 42, 60, 55, 72, 66, 84, 78, 92, 88, 100].map((h, i) => (
+                      <motion.div
+                        key={i}
+                        initial={{ height: 0 }}
+                        animate={{ height: `${h}%` }}
+                        transition={{ duration: 0.7, delay: 0.4 + i * 0.04 }}
+                        className="flex-1 rounded-t bg-gradient-to-t from-brass/25 to-brass/85"
+                      />
+                    ))}
+                  </div>
+                  <p className="mt-2 text-[10px] text-muted-foreground">Revenue by month · trend detected ↗</p>
+                </div>
+                <div className="col-span-2 space-y-2 rounded-xl border bg-card p-3 text-left">
+                  {[
+                    "Revenue trending up (+38% over 12 months)",
+                    "“EMEA” leads all regions with 34% share",
+                    "2 columns had 18% blanks — auto-handled",
+                  ].map((t) => (
+                    <p key={t} className="flex items-start gap-1.5 text-[10px] leading-4 text-muted-foreground">
+                      <Sparkles className="mt-0.5 size-3 shrink-0 text-primary" />
+                      {t}
+                    </p>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        </motion.div>
+      </section>
+
+      {/* Features */}
+      <section id="features" className="relative z-10 mx-auto w-full max-w-6xl px-4 py-20 sm:px-6">
+        <motion.div {...fadeUp} className="mx-auto max-w-2xl text-center">
+          <h2 className="font-display text-4xl tracking-tight">Everything after the upload is automatic</h2>
+          <p className="mt-3 text-sm leading-6 text-muted-foreground">
+            The full pipeline — profiling, cleaning, typing, KPIs, dashboards, insights, forecasting,
+            reports and Q&amp;A — runs the moment your file lands.
+          </p>
+        </motion.div>
+        <div className="mt-10 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          {[
+            {
+              icon: WandSparkles,
+              title: "Auto-clean & profile",
+              body: "Blank columns removed, duplicates dropped, whitespace trimmed, types detected with per-column quality flags you can review before anything is computed.",
+            },
+            {
+              icon: BarChart3,
+              title: "Instant dashboards",
+              body: "KPI cards, trend lines, category breakdowns, distributions and donuts — chosen from your data's actual shape, not a fixed template.",
+            },
+            {
+              icon: MessageCircleQuestion,
+              title: "Ask your data anything",
+              body: "“Top 5 regions by revenue”, “compare 2024 vs 2025” — answers are computed directly against the table, so numbers are exact and reproducible.",
+            },
+            {
+              icon: TrendingUp,
+              title: "Forecasts with confidence bands",
+              body: "Trend + seasonality projection over your time series, with a 95% interval — clearly labeled as statistical estimates, never AI-invented numbers.",
+            },
+            {
+              icon: FileSpreadsheet,
+              title: "One-click reports",
+              body: "A structured markdown report: dataset overview, cleaning log, KPI table, findings, time coverage, forecast and correlations. Copy or download instantly.",
+            },
+            {
+              icon: ShieldCheck,
+              title: "Deterministic by design",
+              body: "Every figure comes from the data engine. AI only helps explain results — the numbers you see are the numbers the math produced.",
+            },
+          ].map((f) => (
+            <motion.div key={f.title} {...fadeUp}>
+              <div className="group h-full rounded-2xl border bg-card/70 p-5 transition-colors hover:border-primary/40">
+                <div className="flex size-10 items-center justify-center rounded-xl bg-primary/10 text-primary transition-transform group-hover:scale-110">
+                  <f.icon className="size-5" />
+                </div>
+                <h3 className="mt-4 text-sm font-semibold">{f.title}</h3>
+                <p className="mt-1.5 text-[13px] leading-6 text-muted-foreground">{f.body}</p>
+              </div>
+            </motion.div>
+          ))}
+        </div>
+      </section>
+
+      {/* Workflow */}
+      <section id="workflow" className="relative z-10 border-y bg-card/30 py-20">
+        <div className="mx-auto w-full max-w-6xl px-4 sm:px-6">
+          <motion.div {...fadeUp} className="mx-auto max-w-2xl text-center">
+            <h2 className="font-display text-4xl tracking-tight">From file to decision in four steps</h2>
+          </motion.div>
+          <div className="mt-10 grid grid-cols-1 gap-4 md:grid-cols-4">
+            {[
+              { n: "01", icon: Database, title: "Upload", body: "CSV, TSV or Excel up to 250k rows. Parsed and validated locally in seconds." },
+              { n: "02", icon: WandSparkles, title: "Clean", body: "Review detected types and issues, then apply the one-click cleaning plan." },
+              { n: "03", icon: LineChart, title: "Analyze", body: "KPIs, dashboard, insights and forecasts generate automatically from clean data." },
+              { n: "04", icon: MessageCircleQuestion, title: "Ask & share", body: "Question your data in plain English, generate a report, publish a read-only link." },
+            ].map((s) => (
+              <motion.div key={s.n} {...fadeUp} className="relative rounded-2xl border bg-card p-5">
+                <span className="absolute right-4 top-3 font-mono text-2xl font-black text-primary/15">{s.n}</span>
+                <div className="flex size-9 items-center justify-center rounded-lg bg-primary/10 text-primary">
+                  <s.icon className="size-4" />
+                </div>
+                <h3 className="mt-3 text-sm font-semibold">{s.title}</h3>
+                <p className="mt-1 text-[13px] leading-6 text-muted-foreground">{s.body}</p>
+              </motion.div>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      {/* Who it's for */}
+      <section id="who" className="relative z-10 mx-auto w-full max-w-6xl px-4 py-20 sm:px-6">
+        <motion.div {...fadeUp} className="mx-auto max-w-2xl text-center">
+          <h2 className="font-display text-4xl tracking-tight">Built for anyone with a spreadsheet</h2>
+        </motion.div>
+        <div className="mt-10 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          {[
+            { title: "Students", body: "Learn analytics on real datasets — profiles, distributions and reports make methods visible." },
+            { title: "Data analysts", body: "Skip the boilerplate. Profile, KPI and chart any file in the time a PivotTable takes to wire up." },
+            { title: "Business users", body: "Upload exports from your tools and get monitoring-ready dashboards without touching code." },
+            { title: "Small businesses", body: "Sales, customer, inventory or finance data — one file in, a decision-ready view out." },
+          ].map((w) => (
+            <motion.div key={w.title} {...fadeUp} className="rounded-2xl border bg-card/70 p-5">
+              <h3 className="text-sm font-semibold text-primary">{w.title}</h3>
+              <p className="mt-1.5 text-[13px] leading-6 text-muted-foreground">{w.body}</p>
+            </motion.div>
+          ))}
+        </div>
+      </section>
+
+      {/* CTA */}
+      <section className="relative z-10 mx-auto w-full max-w-6xl px-4 pb-24 sm:px-6">
+        <motion.div
+          {...fadeUp}
+          className="relative overflow-hidden rounded-3xl border border-brass/20 bg-gradient-to-br from-primary/12 via-card to-mint/8 px-6 py-14 text-center shadow-[0_30px_90px_-40px_rgba(0,0,0,0.8)] backdrop-blur-xl"
+        >
+          <div className="pointer-events-none absolute -top-24 left-1/2 h-64 w-[560px] -translate-x-1/2 rounded-full bg-primary/20 blur-[100px]" />
+          <h2 className="font-display relative text-4xl tracking-tight">Your next dataset is 30 seconds away</h2>
+          <p className="relative mx-auto mt-3 max-w-xl text-sm leading-6 text-muted-foreground">
+            Sign in with your email, drop a file, and watch a full analytical workspace assemble
+            itself — KPIs, charts, insights, forecast, report and Q&amp;A included.
+          </p>
+          <Button size="lg" className="relative mt-7 h-11 rounded-xl px-7 text-sm font-semibold shadow-xl shadow-primary/25" asChild>
+            <Link to="/auth">
+              Start analyzing free <ArrowRight className="size-4" />
+            </Link>
+          </Button>
+        </motion.div>
+      </section>
+
+      <footer className="relative z-10 border-t py-8">
+        <div className="mx-auto flex w-full max-w-6xl flex-wrap items-center justify-between gap-3 px-4 text-xs text-muted-foreground sm:px-6">
+          <p>© {new Date().getFullYear()} Datara — deterministic analytics, AI-assisted narrative.</p>
+          <p className="flex items-center gap-1.5">
+            <ShieldCheck className="size-3.5 text-primary" /> Numbers computed by the engine. Always.
+          </p>
+        </div>
+      </footer>
+    </div>
+  );
+}
+```
+
+---
+
+## FILE 2: src/components/AppShell.tsx
+
+```tsx
+import { DataraLogo } from "@/components/brand/DataraLogo";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Separator } from "@/components/ui/separator";
+import {
+  Sheet,
+  SheetContent,
+  SheetHeader,
+  SheetTitle,
+  SheetTrigger,
+} from "@/components/ui/sheet";
+import { WorkspaceSwitcher, WorkspaceSwitcherMobile } from "@/components/WorkspaceSwitcher";
+import { useAuth } from "@/hooks/use-auth";
+import { cn } from "@/lib/utils";
+import { motion } from "framer-motion";
+import {
+  BarChart3,
+  CalendarClock,
+  CircleDot,
+  Database,
+  FlaskConical,
+  HeartPulse,
+  LayoutDashboard,
+  Lightbulb,
+  LogOut,
+  Menu,
+  MessageCircleQuestion,
+  Table2,
+  Target,
+  TrendingUp,
+} from "lucide-react";
+import { useState, type ReactNode } from "react";
+import { Link, useLocation, useNavigate } from "react-router";
+
+export function BrandMark({ size = "sm" }: { size?: "sm" | "md" }) {
+  return <DataraLogo className={size === "md" ? "h-9 w-auto" : "h-7 w-auto"} />;
+}
+
+interface NavItem {
+  label: string;
+  icon: typeof LayoutDashboard;
+  to: string;
+  hash?: string;
+  /** active when pathname matches exactly */
+  exact?: boolean;
+}
+
+const WORKSPACE_ITEMS: NavItem[] = [
+  { label: "Overview", icon: LayoutDashboard, to: "/dashboard", exact: true },
+  { label: "Datasets", icon: Database, to: "/dashboard", hash: "datasets" },
+];
+
+const DATASET_ITEMS: NavItem[] = [
+  { label: "Dashboard", icon: BarChart3, to: "", hash: "dashboard" },
+  { label: "Data Health", icon: HeartPulse, to: "", hash: "health" },
+  { label: "Data & profile", icon: Table2, to: "", hash: "data" },
+  { label: "Insights", icon: Lightbulb, to: "", hash: "insights" },
+  { label: "Recommendations", icon: Target, to: "", hash: "recommendations" },
+  { label: "Goals", icon: CircleDot, to: "", hash: "goals" },
+  { label: "What-If", icon: FlaskConical, to: "", hash: "what-if" },
+  { label: "Scheduled", icon: CalendarClock, to: "", hash: "scheduled-reports" },
+  { label: "Forecast", icon: TrendingUp, to: "", hash: "forecast" },
+  { label: "Chat with data", icon: MessageCircleQuestion, to: "", hash: "chat" },
+];
+
+function NavLinkItem({
+  item,
+  active,
+  onNavigate,
+}: {
+  item: NavItem;
+  active: boolean;
+  onNavigate?: () => void;
+}) {
+  const cls = cn(
+    "group relative flex items-center gap-2.5 rounded-lg px-3 py-2 text-[13px] font-medium transition-colors duration-200 outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+    active ? "text-primary" : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+  );
+  const current = active ? ("page" as const) : undefined;
+  const inner = (
+    <>
+      {/* Shared-layout pill: glides between the active item as you navigate. */}
+      {active && (
+        <motion.span
+          layoutId="sidebar-active-pill"
+          className="absolute inset-0 rounded-lg bg-primary/12 shadow-[inset_0_0_0_1px_oklch(0.79_0.115_82/0.22)]"
+          transition={{ type: "spring", stiffness: 500, damping: 38 }}
+        />
+      )}
+      <item.icon
+        className={cn(
+          "relative size-4 shrink-0 transition-colors",
+          active ? "text-primary" : "text-muted-foreground/80 group-hover:text-foreground",
+        )}
+      />
+      <span className="relative">{item.label}</span>
+    </>
+  );
+  if (item.hash !== undefined && item.to === "") {
+    return (
+      <a href={`#${item.hash}`} className={cls} aria-current={current} onClick={onNavigate}>
+        {inner}
+      </a>
+    );
+  }
+  return (
+    <Link
+      to={item.hash ? `${item.to}#${item.hash}` : item.to}
+      className={cls}
+      aria-current={current}
+      onClick={onNavigate}
+    >
+      {inner}
+    </Link>
+  );
+}
+
+function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
+  const { user, signOut } = useAuth();
+  const navigate = useNavigate();
+  const { pathname, hash } = useLocation();
+  const datasetId = pathname.startsWith("/d/") ? pathname.split("/")[2] : null;
+
+  const handleSignOut = async () => {
+    await signOut();
+    navigate("/");
+  };
+
+  return (
+    <div className="flex h-full flex-col">
+      <motion.div
+        initial={{ opacity: 0, y: -8 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.4, ease: "easeOut" }}
+        className="px-5 py-5"
+      >
+        <Link to="/dashboard" onClick={onNavigate} className="inline-flex rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring/50">
+          <BrandMark />
+        </Link>
+      </motion.div>
+
+      <div className="pb-2">
+        <WorkspaceSwitcher />
+      </div>
+
+      <nav aria-label="Primary" className="flex-1 space-y-6 overflow-y-auto px-3 pb-4">
+        <div>
+          <p className="px-3 pb-1.5 text-[10px] font-semibold uppercase tracking-[0.16em] text-muted-foreground/70">
+            Workspace
+          </p>
+          <div className="space-y-0.5">
+            {WORKSPACE_ITEMS.map((item) => (
+              <NavLinkItem
+                key={item.label}
+                item={item}
+                active={
+                  item.exact
+                    ? pathname === "/dashboard" && !hash
+                    : pathname === "/dashboard" && hash === "#datasets"
+                }
+                onNavigate={onNavigate}
+              />
+            ))}
+          </div>
+        </div>
+
+        {datasetId && (
+          <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 0.3 }}>
+            <p className="px-3 pb-1.5 text-[10px] font-semibold uppercase tracking-[0.16em] text-muted-foreground/70">
+              This dataset
+            </p>
+            <div className="space-y-0.5">
+              {DATASET_ITEMS.map((item) => (
+                <NavLinkItem
+                  key={item.label}
+                  item={{ ...item, to: pathname }}
+                  active={hash === `#${item.hash}`}
+                  onNavigate={onNavigate}
+                />
+              ))}
+            </div>
+          </motion.div>
+        )}
+      </nav>
+
+      <Separator className="opacity-70" />
+      <div className="space-y-2 px-4 py-4">
+        <p className="truncate text-xs font-medium text-foreground" title={user?.email ?? ""}>
+          {user?.email ?? "signed in"}
+        </p>
+        <Button
+          variant="ghost"
+          size="sm"
+          className="h-8 w-full justify-start gap-2 text-xs text-muted-foreground"
+          onClick={handleSignOut}
+        >
+          <LogOut className="size-3.5" /> Sign out
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+/** Authenticated app chrome: glass sidebar on desktop, sheet nav on mobile. */
+export function AppShell({ children }: { children: ReactNode }) {
+  const [mobileOpen, setMobileOpen] = useState(false);
+
+  return (
+    <div className="min-h-screen">
+      {/* Desktop sidebar */}
+      <aside className="fixed inset-y-0 left-0 z-30 hidden w-60 border-r border-sidebar-border bg-sidebar/70 backdrop-blur-2xl lg:block">
+        <SidebarContent />
+      </aside>
+
+      {/* Mobile top bar */}
+      <header className="sticky top-0 z-30 flex h-14 items-center gap-3 border-b bg-background/80 px-4 backdrop-blur-xl lg:hidden">
+        <Sheet open={mobileOpen} onOpenChange={setMobileOpen}>
+          <SheetTrigger asChild>
+            <Button variant="ghost" size="icon" className="size-8" aria-label="Open navigation">
+              <Menu className="size-4" />
+            </Button>
+          </SheetTrigger>
+          <SheetContent side="left" className="w-72 bg-sidebar/95 p-0 backdrop-blur-2xl">
+            <SheetHeader className="border-b px-5 py-4 text-left">
+              <SheetTitle className="sr-only">Navigation</SheetTitle>
+              <BrandMark />
+            </SheetHeader>
+            <div className="h-[calc(100%-64px)]">
+              <SidebarContent onNavigate={() => setMobileOpen(false)} />
+            </div>
+          </SheetContent>
+        </Sheet>
+        <Link to="/dashboard" className="flex items-center">
+          <BrandMark />
+        </Link>
+        <div className="ml-auto flex items-center gap-2">
+          <WorkspaceSwitcherMobile />
+        </div>
+      </header>
+
+      <main className="lg:pl-60">
+        <motion.div
+          initial={{ opacity: 0, y: 8 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.45, ease: "easeOut" }}
+          className="mx-auto w-full max-w-6xl px-4 pb-16 pt-6 sm:px-6 lg:pt-8"
+        >
+          {children}
+        </motion.div>
+      </main>
+    </div>
+  );
+}
+```
+
+---
+
+## FILE 3: src/components/KpiCards.tsx
+
+```tsx
+import { Card, CardContent } from "@/components/ui/card";
+import { cn } from "@/lib/utils";
+import type { Kpi } from "@/lib/analytics/types";
+import { motion } from "framer-motion";
+import {
+  ResponsiveContainer,
+  Line,
+  LineChart,
+  Tooltip,
+} from "recharts";
+
+function Sparkline({ data, color }: { data: { x: string; y: number }[]; color: string }) {
+  return (
+    <div className="mt-2 h-9">
+      <ResponsiveContainer width="100%" height="100%">
+        <LineChart data={data} margin={{ top: 2, right: 0, bottom: 0, left: 0 }}>
+          <Tooltip
+            contentStyle={{
+              background: "var(--popover)",
+              border: "1px solid var(--border)",
+              borderRadius: 8,
+              fontSize: 11,
+            }}
+            labelStyle={{ color: "var(--muted-foreground)" }}
+            itemStyle={{ color: "var(--popover-foreground)" }}
+          />
+          <Line type="monotone" dataKey="y" stroke={color} strokeWidth={1.5} dot={false} isAnimationActive={false} />
+        </LineChart>
+      </ResponsiveContainer>
+    </div>
+  );
+}
+
+/** Optional goal strip rendered under a KPI when a goal exists for it. */
+export interface KpiCardGoal {
+  achievementPct: number | null;
+  targetLabel: string;
+  statusLabel: string;
+  dot: string;
+}
+
+export function KpiCards({
+  kpis,
+  goalInfo,
+}: {
+  kpis: Kpi[];
+  goalInfo?: Map<string, KpiCardGoal>;
+}) {
+  if (kpis.length === 0) {
+    return (
+      <p className="glass-panel rounded-xl p-6 text-center text-sm text-muted-foreground">
+        No numeric columns were detected, so no KPI cards could be generated.
+      </p>
+    );
+  }
+  return (
+    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
+      {kpis.map((k, i) => {
+        const up = k.delta ? k.delta.pct !== null && k.delta.pct >= 0 : null;
+        const good = k.delta && k.delta.positive ? (k.delta.positive === "up" ? up : !up) : null;
+        const deltaColor =
+          k.delta?.pct != null && good !== null
+            ? good
+              ? "text-mint"
+              : "text-rose-400"
+            : "text-muted-foreground";
+        const goal = goalInfo?.get(k.id);
+        const pct = goal?.achievementPct ?? null;
+        return (
+          // Staggered fade-up on first render; capped so long lists don't wait.
+          <motion.div
+            key={k.id}
+            initial={{ opacity: 0, y: 12 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.45, ease: "easeOut", delay: Math.min(i, 8) * 0.06 }}
+            className="h-full"
+          >
+            <Card className="group h-full gap-2 py-4 transition-all duration-200 hover:-translate-y-0.5 hover:border-brass/40 hover:shadow-[0_18px_40px_-24px_oklch(0.79_0.115_82/0.45)]">
+              <CardContent className="px-4">
+                <div className="flex items-start justify-between gap-2">
+                  <p className="min-w-0 truncate text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground" title={k.label}>
+                    {k.label}
+                  </p>
+                  <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[9px] text-muted-foreground">{k.source}</span>
+                </div>
+                <p className="mt-1 truncate text-2xl font-bold tabular-nums tracking-tight text-foreground" title={k.value}>
+                  {k.value}
+                </p>
+                {k.delta ? (
+                  <p className={cn("mt-0.5 flex items-center gap-1 text-[11px] font-medium", deltaColor)}>
+                    <span aria-hidden>{up ? "▲" : "▼"}</span> {Math.abs(k.delta.pct ?? 0).toFixed(1)}%
+                    <span className="font-normal text-muted-foreground">vs {k.delta.vsLabel}</span>
+                  </p>
+                ) : (
+                  <p className="mt-0.5 truncate text-[11px] text-muted-foreground">{k.hint}</p>
+                )}
+                {k.spark && k.spark.length >= 3 && <Sparkline data={k.spark} color="var(--chart-1)" />}
+                {goal && (
+                  <div className="mt-2 border-t pt-2">
+                    <div className="flex items-center justify-between gap-2 text-[10px]">
+                      <span className="flex min-w-0 items-center gap-1 text-muted-foreground">
+                        <span className={cn("size-1.5 shrink-0 rounded-full", goal.dot)} />
+                        <span className="truncate">
+                          Goal {goal.targetLabel} · {pct === null ? "—" : `${Math.round(pct)}%`}
+                        </span>
+                      </span>
+                      <span className="shrink-0 text-muted-foreground/70">{goal.statusLabel}</span>
+                    </div>
+                    <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-muted/70">
+                      <motion.div
+                        initial={{ width: 0 }}
+                        animate={{ width: `${Math.max(0, Math.min(100, pct ?? 0))}%` }}
+                        transition={{ duration: 0.9, ease: "easeOut", delay: 0.2 + Math.min(i, 8) * 0.06 }}
+                        className={cn(
+                          "h-full rounded-full",
+                          pct === null
+                            ? "bg-muted-foreground/40"
+                            : pct >= 100
+                              ? "bg-mint"
+                              : pct >= 90
+                                ? "bg-sky-400"
+                                : pct >= 70
+                                  ? "bg-amber-500"
+                                  : "bg-rose-500",
+                        )}
+                      />
+                    </div>
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+          </motion.div>
+        );
+      })}
+    </div>
+  );
+}
+```
+
+---
+
+## FILE 4: src/components/ChartCard.tsx
+
+```tsx
+import {
+  Area,
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Cell,
+  ComposedChart,
+  Line,
+  LineChart,
+  Pie,
+  PieChart,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from "recharts";
+import { paletteColor } from "@/lib/analytics/compute";
+import { fmtCompact } from "@/lib/analytics/format";
+import { chartExportRows, downloadCsv, exportFileName } from "@/lib/analytics/io";
+import type { ChartSpec } from "@/lib/analytics/types";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { cn } from "@/lib/utils";
+import { motion } from "framer-motion";
+import { Download } from "lucide-react";
+import { toast } from "sonner";
+
+const axisStyle = { fontSize: 11, fill: "var(--muted-foreground)" } as const;
+
+function tooltipStyle() {
+  return {
+    contentStyle: {
+      background: "color-mix(in oklab, var(--popover) 92%, transparent)",
+      backdropFilter: "blur(12px)",
+      border: "1px solid var(--border)",
+      boxShadow: "0 16px 48px -20px rgba(0,0,0,0.7)",
+      borderRadius: 10,
+      fontSize: 12,
+      color: "var(--popover-foreground)",
+    },
+    itemStyle: { color: "var(--popover-foreground)" },
+    labelStyle: { color: "var(--muted-foreground)", fontSize: 11 },
+  };
+}
+
+/** Entrance wrapper shared by every chart card: fades up once it scrolls into view. */
+function Reveal({ children, className }: { children: React.ReactNode; className?: string }) {
+  return (
+    <motion.div
+      initial={{ opacity: 0, y: 14 }}
+      whileInView={{ opacity: 1, y: 0 }}
+      viewport={{ once: true, margin: "-40px" }}
+      transition={{ duration: 0.5, ease: "easeOut" }}
+      className={cn("h-full", className)}
+    >
+      {children}
+    </motion.div>
+  );
+}
+
+/** Renders one engine-produced ChartSpec with the shared visual language. */
+export function ChartCard({ spec, className }: { spec: ChartSpec; className?: string }) {
+  const t = tooltipStyle();
+  // Feature #13: export the exact aggregated data this chart draws (req 17).
+  const exportData = () => {
+    const tab = chartExportRows(spec);
+    if (!tab || tab.rows.length === 0) {
+      toast.error("There is no data available to export for this chart.");
+      return;
+    }
+    downloadCsv(exportFileName(spec.title, "chart", "csv"), tab.headers, tab.rows);
+    toast.success("Export ready");
+  };
+  let body: React.ReactNode = null;
+
+  if (spec.kind === "line") {
+    body = (
+      <ResponsiveContainer width="100%" height={240}>
+        <LineChart data={spec.series[0]?.points ?? []} margin={{ top: 8, right: 12, bottom: 0, left: 0 }}>
+          <CartesianGrid stroke="var(--border)" strokeDasharray="3 3" vertical={false} />
+          <XAxis dataKey="x" tick={axisStyle} tickLine={false} axisLine={false} minTickGap={24} />
+          <YAxis tick={axisStyle} tickLine={false} axisLine={false} width={54} tickFormatter={(v: number) => fmtCompact(v)} />
+          <Tooltip {...t} />
+          {spec.series.map((s, i) => (
+            <Line
+              key={s.name}
+              type="monotone"
+              dataKey="y"
+              name={s.name}
+              stroke={paletteColor(i)}
+              strokeWidth={2}
+              dot={false}
+              activeDot={{ r: 3 }}
+              isAnimationActive={false}
+            />
+          ))}
+        </LineChart>
+      </ResponsiveContainer>
+    );
+  } else if (spec.kind === "bar") {
+    body = (
+      <ResponsiveContainer width="100%" height={240}>
+        <BarChart data={spec.data} margin={{ top: 8, right: 12, bottom: 0, left: 0 }}>
+          <CartesianGrid stroke="var(--border)" strokeDasharray="3 3" vertical={false} />
+          <XAxis dataKey="x" tick={axisStyle} tickLine={false} axisLine={false} interval={0} angle={-18} textAnchor="end" height={54} />
+          <YAxis tick={axisStyle} tickLine={false} axisLine={false} width={54} tickFormatter={(v: number) => fmtCompact(v)} />
+          <Tooltip {...t} cursor={{ fill: "var(--muted)", opacity: 0.35 }} />
+          <Bar dataKey="y" radius={[5, 5, 0, 0]} isAnimationActive={false}>
+            {spec.data.map((_, i) => (
+              <Cell key={i} fill={paletteColor(0)} fillOpacity={1 - Math.min(0.55, i * 0.06)} />
+            ))}
+          </Bar>
+        </BarChart>
+      </ResponsiveContainer>
+    );
+  } else if (spec.kind === "donut") {
+    const total = spec.data.reduce((a, d) => a + d.y, 0);
+    body = (
+      <div className="flex items-center gap-4">
+        <ResponsiveContainer width="55%" height={220}>
+          <PieChart>
+            <Pie
+              data={spec.data}
+              dataKey="y"
+              nameKey="x"
+              innerRadius="62%"
+              outerRadius="92%"
+              paddingAngle={2}
+              strokeWidth={0}
+              isAnimationActive={false}
+            >
+              {spec.data.map((_, i) => (
+                <Cell key={i} fill={paletteColor(i)} />
+              ))}
+            </Pie>
+            <Tooltip {...t} formatter={(v: number, n: string) => [`${fmtCompact(v)} (${Math.round((v / Math.max(1, total)) * 100)}%)`, n]} />
+          </PieChart>
+        </ResponsiveContainer>
+        <ul className="min-w-0 flex-1 space-y-1.5 text-xs">
+          {spec.data.slice(0, 6).map((d, i) => (
+            <li key={i} className="flex items-center gap-2">
+              <span className="size-2.5 shrink-0 rounded-[3px]" style={{ background: paletteColor(i) }} />
+              <span className="min-w-0 flex-1 truncate text-foreground">{d.x}</span>
+              <span className="tabular-nums text-muted-foreground">
+                {Math.round((d.y / Math.max(1, total)) * 100)}%
+              </span>
+            </li>
+          ))}
+        </ul>
+      </div>
+    );
+  } else {
+    // histogram
+    body = (
+      <ResponsiveContainer width="100%" height={240}>
+        <BarChart data={spec.data} margin={{ top: 8, right: 12, bottom: 0, left: 0 }} barCategoryGap="8%">
+          <CartesianGrid stroke="var(--border)" strokeDasharray="3 3" vertical={false} />
+          <XAxis dataKey="x" tick={axisStyle} tickLine={false} axisLine={false} minTickGap={18} />
+          <YAxis tick={axisStyle} tickLine={false} axisLine={false} width={40} allowDecimals={false} />
+          <Tooltip {...t} cursor={{ fill: "var(--muted)", opacity: 0.35 }} />
+          <Bar dataKey="y" fill={paletteColor(1)} radius={[4, 4, 0, 0]} isAnimationActive={false} />
+        </BarChart>
+      </ResponsiveContainer>
+    );
+  }
+
+  return (
+    <Reveal>
+      <Card className={cn("h-full gap-4 py-5 transition-colors duration-200 hover:border-primary/30", className)}>
+        <CardHeader className="flex-row items-start justify-between space-y-0 px-5">
+          <div className="min-w-0">
+            <CardTitle className="text-sm font-semibold tracking-tight">{spec.title}</CardTitle>
+            {spec.subtitle && <p className="text-xs text-muted-foreground">{spec.subtitle}</p>}
+          </div>
+          <button
+            type="button"
+            onClick={exportData}
+            aria-label={`Export data for ${spec.title}`}
+            title="Export chart data (CSV)"
+            className="shrink-0 rounded-md p-1.5 text-muted-foreground/60 transition-colors hover:bg-muted hover:text-foreground"
+          >
+            <Download className="size-3.5" />
+          </button>
+        </CardHeader>
+        <CardContent className="px-5">{body}</CardContent>
+      </Card>
+    </Reveal>
+  );
+}
+
+/** Forecast chart: history line + banded projection. */
+export function ForecastCard({
+  title,
+  note,
+  history,
+  points,
+}: {
+  title: string;
+  note: string;
+  history: { x: string; y: number }[];
+  points: { x: string; y: number; low: number; high: number }[];
+}) {
+  const t = tooltipStyle();
+  // Solid line = observed history; dashed line = projection. They share the
+  // bridge point (last actual) so the projection visually continues from it.
+  const data = [
+    ...history.map((h, i) => ({
+      x: h.x,
+      y: h.y,
+      yf: i === history.length - 1 ? h.y : null,
+      low: null,
+      high: null,
+    })),
+    ...points.map((p) => ({ x: p.x, y: null, yf: p.y, low: p.low, high: p.high })),
+  ];
+  const splitAt = history.length - 1;
+
+  return (
+    <Reveal>
+      <Card className="h-full gap-4 py-5">
+        <CardHeader className="px-5">
+          <CardTitle className="flex items-center gap-2 text-sm font-semibold tracking-tight">
+            {title}
+            <span className="rounded-full bg-primary/10 px-2 py-0.5 text-[10px] font-medium text-primary">forecast</span>
+          </CardTitle>
+          <p className="text-xs leading-5 text-muted-foreground">{note}</p>
+        </CardHeader>
+        <CardContent className="px-5">
+          <ResponsiveContainer width="100%" height={230}>
+            <ComposedChart data={data} margin={{ top: 8, right: 12, bottom: 0, left: 0 }}>
+              <CartesianGrid stroke="var(--border)" strokeDasharray="3 3" vertical={false} />
+              <XAxis dataKey="x" tick={axisStyle} tickLine={false} axisLine={false} minTickGap={28} />
+              <YAxis tick={axisStyle} tickLine={false} axisLine={false} width={54} tickFormatter={(v: number) => fmtCompact(v)} />
+              <Tooltip {...t} />
+              <Area
+                type="monotone"
+                dataKey="high"
+                stroke="none"
+                fill={paletteColor(0)}
+                fillOpacity={0.12}
+                isAnimationActive={false}
+                connectNulls={false}
+              />
+              <Area
+                type="monotone"
+                dataKey="low"
+                stroke="none"
+                fill="var(--card)"
+                fillOpacity={0.9}
+                isAnimationActive={false}
+                connectNulls={false}
+              />
+              <Line
+                type="monotone"
+                dataKey="y"
+                stroke={paletteColor(0)}
+                strokeWidth={2}
+                dot={false}
+                isAnimationActive={false}
+                connectNulls={false}
+              />
+              <Line
+                type="monotone"
+                dataKey="yf"
+                stroke={paletteColor(0)}
+                strokeWidth={2}
+                strokeDasharray="6 4"
+                dot={false}
+                isAnimationActive={false}
+                connectNulls={false}
+              />
+            </ComposedChart>
+          </ResponsiveContainer>
+          <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+            <span className="inline-flex items-center gap-1.5">
+              <span className="h-[2px] w-4 rounded-full bg-[var(--chart-1)]" /> Historical
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="h-[2px] w-4 rounded-full bg-[var(--chart-1)] [background:repeating-linear-gradient(90deg,var(--chart-1)_0_4px,transparent_4px_7px)]" /> Forecast
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="h-2.5 w-4 rounded-[3px] bg-[var(--chart-1)]/20" /> Confidence range
+            </span>
+          </div>
+          <p className="mt-1.5 text-[10px] normal-case tracking-normal text-muted-foreground">
+            History through “{history[splitAt]?.x ?? history[history.length - 1]?.x}” · projected {points.length} periods with a 95% band. Forecasts
+            estimate future values from your historical data using the engine&apos;s linear
+            trend + seasonality model — they are model estimates, not observed values and
+            not scenarios.
+          </p>
+        </CardContent>
+      </Card>
+    </Reveal>
+  );
+}
+```
