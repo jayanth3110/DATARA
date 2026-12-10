@@ -12,3 +12,8 @@ data/
 *.p12
 *.pfx
 .DS_Store
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
