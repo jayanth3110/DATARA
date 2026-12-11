@@ -691,16 +691,22 @@ export const WorkspaceAccountView: React.FC<WorkspaceAccountViewProps> = ({
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
+                if (busy) return;
                 if (authMode === 'login') {
-                  await runAction(
+                  const ok = await runAction(
                     () => dataraApi.login({ email: authEmail.trim(), password: authPassword }),
                     'Signed in successfully.'
                   );
+                  if (ok) setAuthPassword('');
                 } else if (authMode === 'register') {
-                  await runAction(
+                  const ok = await runAction(
                     () => dataraApi.register({ name: authName.trim(), email: authEmail.trim(), password: authPassword }),
                     'Account registered and workspace initialized.'
                   );
+                  if (ok) {
+                    setAuthPassword('');
+                    setAuthName('');
+                  }
                 } else {
                   const ok = await runAction(
                     () => dataraApi.verifyOtp(authEmail.trim(), otpCode.trim()),

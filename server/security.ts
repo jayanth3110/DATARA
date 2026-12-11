@@ -181,7 +181,7 @@ export function createRateLimiter(opts: {
 }
 
 export function sanitizePublicError(err: unknown): string {
-  const msg = err instanceof Error ? err.message : 'Internal server error.';
+  const msg = err instanceof Error ? err.message : typeof err === 'string' ? err : 'Internal server error.';
   // Strip any file system paths or key strings from client error output
   return msg
     .replace(/\/[^\s:]+\.(ts|js|json)/g, '[internal]')

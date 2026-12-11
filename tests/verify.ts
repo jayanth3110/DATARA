@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -35,15 +36,30 @@ interface ApiCallResult<T = unknown> {
 
 async function apiReq<T = unknown>(
   route: string,
-  opts: { method?: string; token?: string; body?: unknown } = {}
+  opts: {
+    method?: string;
+    token?: string;
+    cookie?: string;
+    origin?: string;
+    omitRequestedWith?: boolean;
+    body?: unknown;
+  } = {}
 ): Promise<ApiCallResult<T>> {
   const start = performance.now();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    'X-Requested-With': 'DataraClient',
   };
+  if (!opts.omitRequestedWith) {
+    headers['X-Requested-With'] = 'DataraClient';
+  }
   if (opts.token) {
     headers.Authorization = `Bearer ${opts.token}`;
+  }
+  if (opts.cookie) {
+    headers.Cookie = opts.cookie;
+  }
+  if (opts.origin) {
+    headers.Origin = opts.origin;
   }
   const res = await fetch(`${BASE_URL}${route}`, {
     method: opts.method ?? 'GET',
@@ -65,6 +81,29 @@ async function apiReq<T = unknown>(
     data: data as T,
     latencyMs: performance.now() - start,
   };
+}
+
+function extractSessionCookiePair(headers: Headers): string {
+  const raw = headers.get('set-cookie') ?? '';
+  const match = raw.match(/datara_session=[^;]+/);
+  return match ? match[0] : '';
+}
+
+async function stopChildServer(proc: ChildProcess | null): Promise<void> {
+  if (!proc || proc.exitCode !== null) return;
+  proc.kill('SIGTERM');
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(() => {
+      if (proc.exitCode === null) {
+        proc.kill('SIGKILL');
+      }
+      resolve();
+    }, 2000);
+    proc.once('exit', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
 }
 
 function summarizeLatencies(samples: number[]): {
@@ -147,33 +186,51 @@ async function runTests(): Promise<void> {
     BASE_URL = `http://127.0.0.1:${TEST_PORT}`;
     console.log(`\n[Verify] Starting isolated test server on port ${TEST_PORT} (DATA_DIR=${tempDataDir})`);
     const tsxBin = path.resolve(process.cwd(), 'node_modules', '.bin', 'tsx');
-    child = spawn(tsxBin, ['server.ts'], {
-      cwd: process.cwd(),
-      env: {
-        ...process.env,
-        PORT: String(TEST_PORT),
-        NODE_ENV: 'production',
-        DATARA_DATA_DIR: tempDataDir,
-        DATA_ENCRYPTION_KEY: TEST_ENCRYPTION_KEY,
-        PLATFORM_OWNER_EMAIL: OWNER_EMAIL,
-        ALLOW_TEST_OTP_PREVIEW: 'false',
-      },
-      stdio: ['ignore', 'ignore', 'pipe'],
-    });
-    child.stderr?.on('data', (chunk) => serverStderr.push(String(chunk)));
+    const spawnManagedServer = (port: number, envOverrides: Record<string, string>): ChildProcess => {
+      const proc = spawn(tsxBin, ['server.ts'], {
+        cwd: process.cwd(),
+        env: {
+          ...process.env,
+          PORT: String(port),
+          NODE_ENV: 'production',
+          DATARA_DATA_DIR: tempDataDir,
+          DATA_ENCRYPTION_KEY: TEST_ENCRYPTION_KEY,
+          PLATFORM_OWNER_EMAIL: OWNER_EMAIL,
+          ALLOW_TEST_OTP_PREVIEW: 'false',
+          ...envOverrides,
+        },
+        stdio: ['ignore', 'ignore', 'pipe'],
+      });
+      proc.stderr?.on('data', (chunk) => serverStderr.push(String(chunk)));
+      return proc;
+    };
+
+    child = spawnManagedServer(TEST_PORT, {});
 
     await waitForServerReady();
     console.log('[Verify] Test server ready.\n');
 
-    // 1. Health & Security Headers check
-    const health = await apiReq<{ ok: boolean; encryptionAtRest: boolean; otpEmailAvailable?: boolean }>('/api/health');
+    // 1. Health, Security Headers & API 404 Catch-All check
+    const health = await apiReq<{
+      ok: boolean;
+      encryptionAtRest: boolean;
+      otpEmailAvailable?: boolean;
+      persistentDataDirConfigured?: boolean;
+      ephemeralStorageRisk?: boolean;
+    }>('/api/health');
     assert.equal(health.status, 200);
     assert.equal(health.data.ok, true);
     assert.equal(health.data.encryptionAtRest, true);
     assert.equal(health.data.otpEmailAvailable, false);
+    assert.equal(health.data.persistentDataDirConfigured, true);
+    assert.equal(health.data.ephemeralStorageRisk, false);
     assert.equal(health.headers.get('x-content-type-options'), 'nosniff');
     assert.equal(health.headers.get('x-powered-by'), null);
-    console.log('✓ Health endpoint & security headers verified');
+
+    const unknownApi = await apiReq<{ error?: string }>('/api/nonexistent-route-check');
+    assert.equal(unknownApi.status, 404);
+    assert.equal(typeof unknownApi.data.error, 'string');
+    console.log('✓ Health endpoint, security headers, and JSON 404 API catch-all verified');
 
     // 2. Unauthenticated access must fail with 401
     const unauthBootstrap = await apiReq('/api/bootstrap');
@@ -275,9 +332,17 @@ async function runTests(): Promise<void> {
     assert.equal(sharedRes.data.dataset?.ownerId, 'redacted');
     assert.equal(sharedRes.data.dataset?.originalRows.length, 0);
 
-    // Logout & verify old session token is immediately invalidated
+    // Verify HTTP session cookie attributes, cookie-only auth, and CSRF defense
+    const setCookieA = userAReg.headers.get('set-cookie') ?? '';
+    assert.ok(setCookieA.includes('datara_session='), 'Registration must issue session cookie');
+    assert.ok(setCookieA.includes('HttpOnly'), 'Session cookie must be HttpOnly');
+    assert.ok(setCookieA.includes('SameSite=Lax'), 'Plain HTTP requests must receive SameSite=Lax cookie');
+    assert.equal(setCookieA.includes('Secure'), false, 'Plain HTTP requests must not set Secure cookie');
+
+    // Logout & verify old session token is immediately invalidated and cookie cleared
     const logoutRes = await apiReq('/api/auth/logout', { method: 'POST', token: tokenA });
     assert.equal(logoutRes.status, 200);
+    assert.ok((logoutRes.headers.get('set-cookie') ?? '').includes('Max-Age=0'), 'Logout must clear session cookie');
     const staleBootstrap = await apiReq('/api/bootstrap', { token: tokenA });
     assert.equal(staleBootstrap.status, 401, 'Session must be rejected after logout');
 
@@ -287,11 +352,27 @@ async function runTests(): Promise<void> {
       body: { email: 'alice@example.com', password: 'StrongPassword123!', timezone: 'Asia/Kolkata' },
     });
     assert.equal(loginResA.status, 200);
-    const tokenA2 = loginResA.data.token;
+    let tokenA2 = loginResA.data.token;
+    const cookieA2 = extractSessionCookiePair(loginResA.headers);
+    assert.ok(cookieA2, 'Login must issue session cookie');
+
+    const cookieBootstrap = await apiReq<WorkspaceBundle>('/api/bootstrap', { cookie: cookieA2 });
+    assert.equal(cookieBootstrap.status, 200, 'Cookie-only authenticated GET must succeed over HTTP');
+    assert.equal(cookieBootstrap.data.user.email, 'alice@example.com');
+
+    const csrfBlocked = await apiReq('/api/workspaces', {
+      method: 'POST',
+      cookie: cookieA2,
+      omitRequestedWith: true,
+      origin: 'https://evil-attacker.example',
+      body: { name: 'CSRF Workspace' },
+    });
+    assert.equal(csrfBlocked.status, 403, 'Cross-site cookie mutation without CSRF header must be blocked');
+
     assert.equal(loginResA.data.bundle.datasets.length, 1);
     assert.equal(loginResA.data.bundle.dashboards.length, 1);
     assert.equal(loginResA.data.bundle.user.isFirstLogin, false, 'Returning login must mark isFirstLogin=false');
-    console.log('✓ Scenario 2: Dataset/dashboard persistence, logout revocation, re-login, and sanitization verified');
+    console.log('✓ Scenario 2: Dataset/dashboard persistence, cookies, CSRF defense, logout revocation, re-login & sanitization verified');
 
     // 5. Scenario 3: Multi-Tenant User Isolation (User B sees 0 of Alice data and gets 403 on Alice resources)
     const userBReg = await apiReq<{ token: string; bundle: WorkspaceBundle }>('/api/auth/register', {
@@ -334,9 +415,74 @@ async function runTests(): Promise<void> {
 
     const bobAdminAttempt = await apiReq('/api/admin/overview', { token: tokenB });
     assert.equal(bobAdminAttempt.status, 403, 'Standard user cannot access Platform Owner API');
-    console.log('✓ Scenario 3: Strict cross-user isolation & IDOR prevention verified');
 
-    // 6. Scenario 4: Demo Mode Isolation
+    // Direct resource endpoint IDOR / unauthenticated checks
+    assert.equal((await apiReq(`/api/datasets/${dsA.id}`)).status, 401);
+    assert.equal((await apiReq(`/api/dashboards/${dashA.id}`)).status, 401);
+    assert.equal((await apiReq(`/api/datasets/${dsA.id}`, { token: tokenB })).status, 403);
+    assert.equal((await apiReq(`/api/dashboards/${dashA.id}`, { token: tokenB })).status, 403);
+    assert.equal((await apiReq(`/api/datasets/${dsA.id}`, { method: 'DELETE', token: tokenB })).status, 403);
+    assert.equal(
+      (
+        await apiReq('/api/datasets', {
+          method: 'POST',
+          token: tokenB,
+          body: { dataset: makeSampleDataset(dsA.id, bundleB.activeWorkspaceId, 'Collision Attempt', bundleB.user.id) },
+        })
+      ).status,
+      403,
+      'User B cannot create a dataset using User A dataset ID'
+    );
+    assert.equal(
+      (
+        await apiReq(`/api/workspace/${bundleB.activeWorkspaceId}/sync`, {
+          method: 'POST',
+          token: tokenB,
+          body: {
+            dashboards: [
+              {
+                ...dashA,
+                id: dashA.id,
+                workspaceId: bundleB.activeWorkspaceId,
+                datasetId: '',
+              },
+            ],
+          },
+        })
+      ).status,
+      403,
+      'User B cannot overwrite or hijack User A dashboard ID in sync'
+    );
+    assert.equal(
+      (
+        await apiReq(`/api/workspace/${bundleB.activeWorkspaceId}/sync`, {
+          method: 'POST',
+          token: tokenB,
+          body: {
+            dashboards: [
+              {
+                ...dashA,
+                id: 'dash_bob_clean',
+                workspaceId: bundleB.activeWorkspaceId,
+                datasetId: '',
+                shareToken: serverGeneratedToken,
+              },
+            ],
+          },
+        })
+      ).status,
+      403,
+      'User B cannot claim User A shareToken'
+    );
+
+    // Multi-user logout independence: Bob logging out invalidates Bob only; Alice remains logged in
+    const bobLogout = await apiReq('/api/auth/logout', { method: 'POST', token: tokenB });
+    assert.equal(bobLogout.status, 200);
+    assert.equal((await apiReq('/api/bootstrap', { token: tokenB })).status, 401);
+    assert.equal((await apiReq('/api/bootstrap', { token: tokenA2 })).status, 200);
+    console.log('✓ Scenario 3: Strict cross-user isolation, IDOR prevention & independent multi-user sessions verified');
+
+    // 6. Scenario 4: Demo Mode Isolation & Role Preview Switch
     const demoRes = await apiReq<{ token: string; bundle: WorkspaceBundle }>('/api/auth/demo', {
       method: 'POST',
       body: {},
@@ -353,7 +499,19 @@ async function runTests(): Promise<void> {
     );
     const demoAdminAttempt = await apiReq('/api/admin/overview', { token: demoRes.data.token });
     assert.equal(demoAdminAttempt.status, 403, 'Demo user must be rejected from admin endpoints');
-    console.log('✓ Scenario 4: Demo Mode strictly isolated from real accounts & Platform Owner console');
+
+    // Demo owner switching to demo analyst must retain Demo Workspace read access
+    const demoSwitchRes = await apiReq<{ token: string; bundle: WorkspaceBundle }>('/api/auth/switch-account', {
+      method: 'POST',
+      token: demoRes.data.token,
+      body: { userId: 'usr_analyst' },
+    });
+    assert.equal(demoSwitchRes.status, 200);
+    assert.equal(demoSwitchRes.data.bundle.isRolePreview, true);
+    const demoDsId = demoSwitchRes.data.bundle.datasets[0]?.id;
+    assert.ok(demoDsId);
+    assert.equal((await apiReq(`/api/datasets/${demoDsId}`, { token: demoSwitchRes.data.token })).status, 200);
+    console.log('✓ Scenario 4: Demo Mode strictly isolated from real accounts & role preview switch verified');
 
     // 7. Scenario 5: Platform Owner Authentication, User/Dashboard Inspection & Audit Log
     const ownerReg = await apiReq<{ token: string; bundle: WorkspaceBundle }>('/api/auth/register', {
@@ -366,7 +524,7 @@ async function runTests(): Promise<void> {
       },
     });
     assert.equal(ownerReg.status, 201);
-    const ownerToken = ownerReg.data.token;
+    let ownerToken = ownerReg.data.token;
     assert.equal(ownerReg.data.bundle.user.isPlatformOwner, true);
     assert.equal(ownerReg.data.bundle.datasets.length, 0, 'Platform owner personal workspace starts clean too');
 
@@ -392,15 +550,93 @@ async function runTests(): Promise<void> {
     );
     console.log('✓ Scenario 5: Platform Owner governance console & audit trail verified');
 
-    // 8. Encryption at Rest Verification on Disk
+    // 8. Encryption at Rest Verification on Disk (Store + Sessions)
     const storeFilePath = path.join(tempDataDir, 'datara-store.json');
+    const sessionsFilePath = path.join(tempDataDir, 'datara-sessions.json');
     const storeDiskRaw = fs.readFileSync(storeFilePath, 'utf8');
     const storeDiskJson = JSON.parse(storeDiskRaw) as { encrypted?: boolean; alg?: string };
     assert.equal(storeDiskJson.encrypted, true, 'datara-store.json must be encrypted at rest on disk');
     assert.equal(storeDiskJson.alg, 'aes-256-gcm');
     assert.equal(storeDiskRaw.includes('Alice Q1 Ledger'), false, 'Plaintext dataset names must not appear on disk');
     assert.equal(storeDiskRaw.includes('alice@example.com'), false, 'Plaintext emails must not appear on disk');
-    console.log('✓ Encryption at rest verified on disk (AES-256-GCM envelope; zero plaintext leakage)');
+    const sessionsDiskJson = JSON.parse(fs.readFileSync(sessionsFilePath, 'utf8')) as { encrypted?: boolean; alg?: string };
+    assert.equal(sessionsDiskJson.encrypted, true, 'datara-sessions.json must be encrypted at rest on disk');
+    console.log('✓ Encryption at rest verified on disk (AES-256-GCM store & sessions; zero plaintext leakage)');
+
+    // 8b. Server Restart Persistence + Fail-Closed Key Protection
+    // Log Alice out before restart so we explicitly verify logout + full process restart + re-login
+    assert.equal((await apiReq('/api/auth/logout', { method: 'POST', token: tokenA2 })).status, 200);
+    await stopChildServer(child);
+    child = null;
+    const storeHashBeforeRestart = crypto.createHash('sha256').update(fs.readFileSync(storeFilePath)).digest('hex');
+    const sessionsHashBeforeRestart = crypto.createHash('sha256').update(fs.readFileSync(sessionsFilePath)).digest('hex');
+
+    // Missing DATA_ENCRYPTION_KEY must fail closed without overwriting encrypted store or sessions on disk
+    const expectStartupFailure = async (badKey: string, label: string): Promise<void> => {
+      const failPort = await getFreePort();
+      const badProc = spawnManagedServer(failPort, { DATA_ENCRYPTION_KEY: badKey });
+      const exitCode = await new Promise<number | null>((resolve) => {
+        const timer = setTimeout(() => {
+          badProc.kill('SIGKILL');
+          resolve(null);
+        }, 5000);
+        badProc.once('exit', (code) => {
+          clearTimeout(timer);
+          resolve(code);
+        });
+      });
+      assert.notEqual(exitCode, 0, `${label}: server must refuse to start when encrypted store cannot be decrypted`);
+      assert.notEqual(exitCode, null, `${label}: server must exit cleanly instead of hanging`);
+      const hashAfterFailure = crypto.createHash('sha256').update(fs.readFileSync(storeFilePath)).digest('hex');
+      const sessHashAfterFailure = crypto.createHash('sha256').update(fs.readFileSync(sessionsFilePath)).digest('hex');
+      assert.equal(hashAfterFailure, storeHashBeforeRestart, `${label}: encrypted store on disk must never be overwritten`);
+      assert.equal(
+        sessHashAfterFailure,
+        sessionsHashBeforeRestart,
+        `${label}: encrypted sessions on disk must never be overwritten`
+      );
+    };
+
+    await expectStartupFailure('', 'Missing DATA_ENCRYPTION_KEY');
+    await expectStartupFailure('wrong_encryption_key_32_bytes_long', 'Wrong DATA_ENCRYPTION_KEY');
+
+    // Restart server cleanly with original DATA_ENCRYPTION_KEY and DATARA_DATA_DIR
+    TEST_PORT = await getFreePort();
+    BASE_URL = `http://127.0.0.1:${TEST_PORT}`;
+    child = spawnManagedServer(TEST_PORT, {});
+    await waitForServerReady();
+
+    // Alice logs back in after full restart using original credentials
+    const alicePostRestart = await apiReq<{ token: string; bundle: WorkspaceBundle }>('/api/auth/login', {
+      method: 'POST',
+      body: { email: 'alice@example.com', password: 'StrongPassword123!', timezone: 'Asia/Kolkata' },
+    });
+    assert.equal(alicePostRestart.status, 200, 'Alice must log in successfully after logout & server restart');
+    tokenA2 = alicePostRestart.data.token;
+    assert.equal(alicePostRestart.data.bundle.user.isFirstLogin, false);
+    assert.equal(alicePostRestart.data.bundle.datasets.length, 1);
+    assert.equal(alicePostRestart.data.bundle.datasets[0].name, 'Alice Q1 Ledger');
+    assert.equal(alicePostRestart.data.bundle.dashboards.length, 1);
+
+    // Bob logs back in after restart and isolation still holds
+    const bobPostRestart = await apiReq<{ token: string; bundle: WorkspaceBundle }>('/api/auth/login', {
+      method: 'POST',
+      body: { email: 'bob@example.com', password: 'StrongPassword456!', timezone: 'America/New_York' },
+    });
+    assert.equal(bobPostRestart.status, 200);
+    assert.equal(bobPostRestart.data.bundle.datasets.length, 0);
+    assert.equal((await apiReq(`/api/datasets/${dsA.id}`, { token: bobPostRestart.data.token })).status, 403);
+
+    // Platform Owner logs back in after restart (previous session also persists across restart)
+    assert.equal((await apiReq('/api/admin/overview', { token: ownerToken })).status, 200);
+    const ownerPostRestart = await apiReq<{ token: string; bundle: WorkspaceBundle }>('/api/auth/login', {
+      method: 'POST',
+      body: { email: OWNER_EMAIL, password: 'OwnerStrongPassword999!', timezone: 'Asia/Kolkata' },
+    });
+    assert.equal(ownerPostRestart.status, 200);
+    assert.equal(ownerPostRestart.data.bundle.user.isPlatformOwner, true);
+    ownerToken = ownerPostRestart.data.token;
+    console.log('✓ Server restart persistence, fail-closed missing/wrong key protection, and post-restart isolation verified');
 
     // 9. OTP Delivery Hardening (without SMTP_WEBHOOK_URL & ALLOW_TEST_OTP_PREVIEW=false -> 503, no leaked code)
     const otpReq = await apiReq<{ previewCode?: string; error?: string }>('/api/auth/request-otp', {
@@ -577,21 +813,7 @@ async function runTests(): Promise<void> {
     }
     process.exitCode = 1;
   } finally {
-    if (child && child.exitCode === null) {
-      child.kill('SIGTERM');
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(() => {
-          if (child && child.exitCode === null) {
-            child.kill('SIGKILL');
-          }
-          resolve();
-        }, 1500);
-        child?.once('exit', () => {
-          clearTimeout(timer);
-          resolve();
-        });
-      });
-    }
+    await stopChildServer(child);
     fs.rmSync(tempDataDir, { recursive: true, force: true });
   }
 }

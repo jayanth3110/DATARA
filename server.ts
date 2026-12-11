@@ -141,6 +141,8 @@ function loadSessions(): void {
       list = parsedUnknown as Array<SessionRecord & { token?: string }>;
     }
     const now = Date.now();
+    let sawPlaintext = false;
+    if (Array.isArray(parsedUnknown)) sawPlaintext = true;
     for (const s of list) {
       const tokenHash = s?.tokenHash || (s?.token ? hashSessionToken(s.token) : '');
       if (tokenHash && s?.userId && now - s.createdAt < SESSION_TTL_MS) {
@@ -151,6 +153,9 @@ function loadSessions(): void {
           createdAt: s.createdAt,
         });
       }
+    }
+    if (sawPlaintext && getEncryptionKeyInfo().configured) {
+      saveSessions();
     }
   } catch {
     // start with clean session store if unreadable
@@ -196,18 +201,30 @@ function revokeUserSessions(userId: string): void {
   if (changed) saveSessions();
 }
 
-function setSessionCookie(res: Response, token: string): void {
+function isHttpsRequest(req: Request): boolean {
+  if (req.secure) return true;
+  const proto = String(req.headers['x-forwarded-proto'] ?? '').split(',')[0].trim().toLowerCase();
+  return proto === 'https';
+}
+
+function setSessionCookie(req: Request, res: Response, token: string): void {
   const maxAgeSec = Math.floor(SESSION_TTL_MS / 1000);
+  const cookieAttrs = isHttpsRequest(req)
+    ? 'HttpOnly; Secure; SameSite=None; Partitioned'
+    : 'HttpOnly; SameSite=Lax';
   res.setHeader(
     'Set-Cookie',
-    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAgeSec}; HttpOnly; Secure; SameSite=None; Partitioned`
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAgeSec}; ${cookieAttrs}`
   );
 }
 
-function clearSessionCookie(res: Response): void {
+function clearSessionCookie(req: Request, res: Response): void {
+  const cookieAttrs = isHttpsRequest(req)
+    ? 'HttpOnly; Secure; SameSite=None; Partitioned'
+    : 'HttpOnly; SameSite=Lax';
   res.setHeader(
     'Set-Cookie',
-    `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned`
+    `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; ${cookieAttrs}`
   );
 }
 
@@ -237,8 +254,19 @@ function hashPassword(password: string, salt?: string): { hash: string; salt: st
 }
 
 function verifyPassword(password: string, salt: string, expectedHash: string): boolean {
+  if (!salt || !expectedHash || typeof salt !== 'string' || typeof expectedHash !== 'string') {
+    return false;
+  }
+  if (!/^[0-9a-f]+$/i.test(expectedHash) || expectedHash.length % 2 !== 0) {
+    return false;
+  }
   const { hash } = hashPassword(password, salt);
-  return crypto.timingSafeEqual(Buffer.from(hash, 'hex'), Buffer.from(expectedHash, 'hex'));
+  const actualBuf = Buffer.from(hash, 'hex');
+  const expectedBuf = Buffer.from(expectedHash, 'hex');
+  if (actualBuf.length === 0 || actualBuf.length !== expectedBuf.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(actualBuf, expectedBuf);
 }
 
 function createInitialStore(): DataraStore {
@@ -734,7 +762,7 @@ function requireWorkspacePermission(
 ): { user: StoredUser; role: WorkspaceRole; session: SessionRecord } | null {
   const auth = requireAuth(req, res);
   if (!auth) return null;
-  const isDemoActor = Boolean(auth.session.impersonatorUserId ? false : auth.user.isDemoAccount || DEMO_USER_IDS.has(auth.user.id));
+  const isDemoActor = Boolean(auth.user.isDemoAccount || DEMO_USER_IDS.has(auth.user.id));
   if (!isDemoActor && workspaceId === DEMO_WORKSPACE_ID) {
     res.status(403).json({ error: 'Access denied: real accounts cannot access the isolated Demo Workspace.' });
     return null;
@@ -922,6 +950,8 @@ async function startServer() {
     const aiConfigured = Boolean(
       (process.env.GEMINI_API_KEY ?? '').trim() && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'
     );
+    const persistentDataDirConfigured = Boolean((process.env.DATARA_DATA_DIR ?? '').trim());
+    const ephemeralStorageRisk = Boolean(process.env.K_SERVICE && !persistentDataDirConfigured);
     res.json({
       ok: true,
       service: 'datara-api',
@@ -930,6 +960,8 @@ async function startServer() {
       otpEmailAvailable,
       platformOwnerConfigured,
       aiConfigured,
+      persistentDataDirConfigured,
+      ephemeralStorageRisk,
     });
   });
 
@@ -961,7 +993,7 @@ async function startServer() {
       }
     }
     const token = createSession(demoUser.id);
-    setSessionCookie(res, token);
+    setSessionCookie(req, res, token);
     res.json({ token, bundle: buildBundleForUser(demoUser, false) });
   });
 
@@ -1054,7 +1086,7 @@ async function startServer() {
     saveStore(store);
 
     const token = createSession(userId);
-    setSessionCookie(res, token);
+    setSessionCookie(req, res, token);
     res.status(201).json({ token, bundle: buildBundleForUser(newUser, false) });
   });
 
@@ -1065,6 +1097,12 @@ async function startServer() {
       return;
     }
     const cleanEmail = email.trim().toLowerCase();
+    if (loginFailures.size > 5000) {
+      const nowMs = Date.now();
+      for (const [k, v] of loginFailures.entries()) {
+        if (v.lockUntil && v.lockUntil <= nowMs) loginFailures.delete(k);
+      }
+    }
     const failState = loginFailures.get(cleanEmail);
     if (failState && failState.lockUntil > Date.now()) {
       res.status(429).json({ error: 'Account temporarily locked due to repeated failed sign-in attempts. Please wait 5 minutes.' });
@@ -1095,7 +1133,7 @@ async function startServer() {
     saveStore(store);
 
     const token = createSession(user.id);
-    setSessionCookie(res, token);
+    setSessionCookie(req, res, token);
     res.json({ token, bundle: buildBundleForUser(user, false) });
   });
 
@@ -1191,7 +1229,7 @@ async function startServer() {
     saveStore(store);
 
     const token = createSession(user.id);
-    setSessionCookie(res, token);
+    setSessionCookie(req, res, token);
     res.json({ token, bundle: buildBundleForUser(user, false) });
   });
 
@@ -1220,17 +1258,21 @@ async function startServer() {
     sessions.delete(auth.session.tokenHash);
     const nextImpersonator = targetUser.id === actorOwnerId ? undefined : actorOwnerId;
     const token = createSession(targetUser.id, nextImpersonator);
-    setSessionCookie(res, token);
+    setSessionCookie(req, res, token);
     res.json({ token, bundle: buildBundleForUser(targetUser, Boolean(nextImpersonator)) });
   });
 
   app.post('/api/auth/logout', (req, res) => {
     const auth = resolveSessionAuth(req);
     if (auth) {
+      if (auth.usedCookie && !isSameOriginMutationAllowed(req)) {
+        res.status(403).json({ error: 'Cross-site mutation blocked.' });
+        return;
+      }
       sessions.delete(auth.session.tokenHash);
       saveSessions();
     }
-    clearSessionCookie(res);
+    clearSessionCookie(req, res);
     res.json({ ok: true });
   });
 
@@ -1546,8 +1588,21 @@ async function startServer() {
       }
       user.activeWorkspaceId = activeWorkspaceId;
     }
-    if (notificationPreferences) {
-      user.notificationPreferences = { ...user.notificationPreferences, ...notificationPreferences };
+    if (notificationPreferences && typeof notificationPreferences === 'object') {
+      user.notificationPreferences = {
+        goalAlerts:
+          typeof notificationPreferences.goalAlerts === 'boolean'
+            ? notificationPreferences.goalAlerts
+            : user.notificationPreferences.goalAlerts,
+        anomalyAlerts:
+          typeof notificationPreferences.anomalyAlerts === 'boolean'
+            ? notificationPreferences.anomalyAlerts
+            : user.notificationPreferences.anomalyAlerts,
+        reportUpdates:
+          typeof notificationPreferences.reportUpdates === 'boolean'
+            ? notificationPreferences.reportUpdates
+            : user.notificationPreferences.reportUpdates,
+      };
     }
     saveStore(store);
     res.json({ bundle: buildBundleForUser(user, Boolean(session.impersonatorUserId)) });
@@ -1759,6 +1814,19 @@ async function startServer() {
   });
 
   // Datasets CRUD
+  app.get('/api/datasets/:id', (req, res) => {
+    const existing = store.datasets.find((d) => d.id === req.params.id);
+    if (!existing) {
+      const auth = requireAuth(req, res);
+      if (!auth) return;
+      res.status(404).json({ error: 'Dataset not found.' });
+      return;
+    }
+    const perm = requireWorkspacePermission(req, res, existing.workspaceId, ['OWNER', 'ADMIN', 'EDITOR', 'VIEWER']);
+    if (!perm) return;
+    res.json({ dataset: existing });
+  });
+
   app.post('/api/datasets', (req, res) => {
     const { dataset: rawDataset } = req.body as { dataset?: Dataset };
     if (!rawDataset?.workspaceId || !rawDataset.name || !Array.isArray(rawDataset.rows)) {
@@ -1767,9 +1835,16 @@ async function startServer() {
     }
     const perm = requireWorkspacePermission(req, res, rawDataset.workspaceId, ['OWNER', 'ADMIN', 'EDITOR']);
     if (!perm) return;
-    if (rawDataset.id && store.datasets.some((d) => d.id === rawDataset.id)) {
-      res.status(409).json({ error: 'Dataset with this identifier already exists.' });
-      return;
+    if (rawDataset.id) {
+      const existingById = store.datasets.find((d) => d.id === rawDataset.id);
+      if (existingById) {
+        if (existingById.workspaceId !== rawDataset.workspaceId) {
+          res.status(403).json({ error: 'Dataset identifier is not permitted for this workspace.' });
+          return;
+        }
+        res.status(409).json({ error: 'Dataset with this identifier already exists.' });
+        return;
+      }
     }
     const dataset: Dataset = {
       ...sanitizeDatasetInput(rawDataset),
@@ -1851,6 +1926,8 @@ async function startServer() {
   app.put('/api/datasets/:id', (req, res) => {
     const existing = store.datasets.find((d) => d.id === req.params.id);
     if (!existing) {
+      const auth = requireAuth(req, res);
+      if (!auth) return;
       res.status(404).json({ error: 'Dataset not found.' });
       return;
     }
@@ -1866,6 +1943,7 @@ async function startServer() {
       id: existing.id,
       workspaceId: existing.workspaceId,
       ownerId: existing.ownerId,
+      ownerName: existing.ownerName,
     };
     store.datasets = store.datasets.map((d) => (d.id === req.params.id ? sanitizedDataset : d));
 
@@ -1900,6 +1978,8 @@ async function startServer() {
   app.delete('/api/datasets/:id', (req, res) => {
     const existing = store.datasets.find((d) => d.id === req.params.id);
     if (!existing) {
+      const auth = requireAuth(req, res);
+      if (!auth) return;
       res.status(404).json({ error: 'Dataset not found.' });
       return;
     }
@@ -1917,12 +1997,45 @@ async function startServer() {
     res.json({ bundle: buildBundleForUser(perm.user, Boolean(perm.session.impersonatorUserId)) });
   });
 
+  app.get('/api/dashboards/:id', (req, res) => {
+    const existing = store.dashboards.find((d) => d.id === req.params.id);
+    if (!existing) {
+      const auth = requireAuth(req, res);
+      if (!auth) return;
+      res.status(404).json({ error: 'Dashboard not found.' });
+      return;
+    }
+    const perm = requireWorkspacePermission(req, res, existing.workspaceId, ['OWNER', 'ADMIN', 'EDITOR', 'VIEWER']);
+    if (!perm) return;
+    res.json({ dashboard: existing });
+  });
+
   // Generic workspace entity sync endpoints with strict cross-tenant referential verification
   app.post('/api/workspace/:workspaceId/sync', (req, res) => {
     const { workspaceId } = req.params;
     const perm = requireWorkspacePermission(req, res, workspaceId, ['OWNER', 'ADMIN', 'EDITOR']);
     if (!perm) return;
-    const body = req.body as Partial<DataraStore>;
+    const body = (req.body ?? {}) as Partial<DataraStore>;
+
+    const syncKeys = [
+      'kpis',
+      'dashboards',
+      'anomalies',
+      'recommendations',
+      'goals',
+      'scenarios',
+      'stories',
+      'reports',
+      'scheduledReports',
+      'notifications',
+    ] as const;
+    for (const key of syncKeys) {
+      const val = body[key];
+      if (val !== undefined && !Array.isArray(val)) {
+        res.status(400).json({ error: `Invalid payload: ${key} must be an array.` });
+        return;
+      }
+    }
 
     const allowedDatasetIds = new Set(
       store.datasets.filter((d) => d.workspaceId === workspaceId).map((d) => d.id)
@@ -1949,6 +2062,50 @@ async function startServer() {
       return;
     }
 
+    const hasForeignEntityId = <T extends { id?: string; workspaceId: string }>(
+      existing: T[],
+      incoming?: T[]
+    ): boolean => {
+      if (!Array.isArray(incoming)) return false;
+      const foreignIds = new Set(existing.filter((item) => item.workspaceId !== workspaceId).map((item) => item.id));
+      return incoming.some((item) => Boolean(item?.id) && foreignIds.has(item.id!));
+    };
+
+    if (
+      hasForeignEntityId(store.kpis, body.kpis) ||
+      hasForeignEntityId(store.dashboards, body.dashboards) ||
+      hasForeignEntityId(store.anomalies, body.anomalies) ||
+      hasForeignEntityId(store.recommendations, body.recommendations) ||
+      hasForeignEntityId(store.goals, body.goals) ||
+      hasForeignEntityId(store.scenarios, body.scenarios) ||
+      hasForeignEntityId(store.stories, body.stories) ||
+      hasForeignEntityId(store.reports, body.reports) ||
+      hasForeignEntityId(store.scheduledReports, body.scheduledReports) ||
+      hasForeignEntityId(store.notifications, body.notifications)
+    ) {
+      recordServerError(req, 403, 'Rejected cross-workspace entity identifier collision in /sync.', perm.user.id);
+      res.status(403).json({ error: 'Cross-workspace entity identifier rejected.' });
+      return;
+    }
+
+    if (Array.isArray(body.goals)) {
+      const foreignKpiIds = new Set(store.kpis.filter((k) => k.workspaceId !== workspaceId).map((k) => k.id));
+      if (body.goals.some((g) => Boolean(g?.kpiId) && foreignKpiIds.has(g.kpiId))) {
+        recordServerError(req, 403, 'Rejected cross-workspace KPI reference in /sync.', perm.user.id);
+        res.status(403).json({ error: 'Cross-workspace KPI reference rejected.' });
+        return;
+      }
+    }
+
+    if (Array.isArray(body.stories)) {
+      const foreignDashIds = new Set(store.dashboards.filter((d) => d.workspaceId !== workspaceId).map((d) => d.id));
+      if (body.stories.some((s) => Boolean(s?.dashboardId) && foreignDashIds.has(s.dashboardId))) {
+        recordServerError(req, 403, 'Rejected cross-workspace dashboard reference in /sync.', perm.user.id);
+        res.status(403).json({ error: 'Cross-workspace dashboard reference rejected.' });
+        return;
+      }
+    }
+
     if (body.dashboards) {
       const ws = store.workspaces.find((w) => w.id === workspaceId);
       const limits = PLAN_LIMITS[ws?.plan ?? 'Pro'] ?? PLAN_LIMITS.Pro;
@@ -1959,14 +2116,34 @@ async function startServer() {
         });
         return;
       }
-      body.dashboards = body.dashboards.map((d) => ({
-        ...d,
-        shareToken: d.isPublicReadOnly
-          ? d.shareToken && d.shareToken.length >= 16
-            ? d.shareToken
-            : generateSecureToken(16)
-          : undefined,
-      }));
+      const foreignShareTokens = new Set(
+        store.dashboards
+          .filter((d) => d.workspaceId !== workspaceId && d.shareToken)
+          .map((d) => d.shareToken!)
+      );
+      if (body.dashboards.some((d) => d.shareToken && foreignShareTokens.has(d.shareToken))) {
+        recordServerError(req, 403, 'Rejected cross-workspace shareToken collision in /sync.', perm.user.id);
+        res.status(403).json({ error: 'Share token conflicts with another workspace.' });
+        return;
+      }
+      const existingDashMap = new Map(
+        store.dashboards.filter((d) => d.workspaceId === workspaceId).map((d) => [d.id, d])
+      );
+      body.dashboards = body.dashboards.map((d) => {
+        const existingDash = existingDashMap.get(d.id);
+        let nextShareToken: string | undefined;
+        if (d.isPublicReadOnly) {
+          if (existingDash?.shareToken && d.shareToken === existingDash.shareToken) {
+            nextShareToken = existingDash.shareToken;
+          } else {
+            nextShareToken = generateSecureToken(16);
+          }
+        }
+        return {
+          ...d,
+          shareToken: nextShareToken,
+        };
+      });
     }
 
     const replaceForWs = <T extends { workspaceId: string }>(arr: T[], incoming?: T[]): T[] => {
@@ -2470,6 +2647,11 @@ Never invent metrics or unsupported causality. Identify forecasts as forecasts.`
     }
   });
 
+  // Catch-all 404 for unknown /api routes so API misses never fall through to SPA HTML
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
   // Error handler for API routes (sanitized message, structured log)
   app.use('/api', (err: Error, req: Request, res: Response, _next: NextFunction) => {
     recordServerError(req, 500, err.message || 'Internal server error.');
@@ -2521,7 +2703,14 @@ Never invent metrics or unsupported causality. Identify forecasts as forecasts.`
   });
 
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`Datara server running on http://localhost:${PORT}`);
+    const encConfigured = getEncryptionKeyInfo().configured;
+    console.log(`Datara server running on http://localhost:${PORT} (encryptionAtRest=${encConfigured})`);
+    if (process.env.K_SERVICE && !(process.env.DATARA_DATA_DIR ?? '').trim()) {
+      console.warn(
+        '[Datara Persistence Warning] Running on Cloud Run with local container storage (./data). ' +
+          'Container filesystem writes are ephemeral across revisions/restarts; mount persistent storage or configure DATARA_DATA_DIR / external database for multi-instance persistence.'
+      );
+    }
   });
 }
 

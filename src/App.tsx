@@ -34,7 +34,7 @@ import { ProvenanceModal } from './components/ProvenanceModal';
 import { DatasetInspectorDrawer } from './components/DatasetInspectorDrawer';
 import { DataraChart } from './components/DataraChart';
 import { buildPersonalizedGreeting } from './utils/greeting';
-import { dataraApi } from './services/apiClient';
+import { dataraApi, registerUnauthorizedHandler, setAuthToken } from './services/apiClient';
 import {
   calculateKPI,
   computeAggregation,
@@ -534,6 +534,8 @@ export function App() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [showMarketing, setShowMarketing] = useState(true);
+  const [marketingAuthTab, setMarketingAuthTab] = useState<'register' | 'login' | 'otp'>('register');
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<AppTab>(() => {
     const hash = window.location.hash.replace(/^#/, '');
     const allTabs = [...NAV_GROUPS.flatMap((g) => g.items.map((i) => i.id)), 'admin'];
@@ -546,6 +548,7 @@ export function App() {
   const [schemaDrawerOpen, setSchemaDrawerOpen] = useState(false);
   const [provenanceRecord, setProvenanceRecord] = useState<ProvenanceRecord | null>(null);
   const authOverrideRef = useRef(false);
+  const currentUserIdRef = useRef<string | null>(null);
   const notificationsRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -556,8 +559,43 @@ export function App() {
     }
   }, [activeTab, shareToken, showMarketing]);
 
+  const clearClientWorkspaceState = (notice: string | null = null, nextAuthTab: 'register' | 'login' = 'login') => {
+    setAuthToken(null);
+    authOverrideRef.current = false;
+    currentUserIdRef.current = null;
+    setBundle(null);
+    setActiveDatasetId('');
+    setWorkspaceError(null);
+    setErrorMsg(null);
+    setProvenanceRecord(null);
+    setSchemaDrawerOpen(false);
+    setNotificationsOpen(false);
+    setMobileNavOpen(false);
+    setActiveTab('dashboards');
+    setAuthNotice(notice);
+    setMarketingAuthTab(nextAuthTab);
+    if (window.location.hash) {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    }
+    setShowMarketing(true);
+  };
+
   const applyBundle = (next: WorkspaceBundle) => {
+    const userChanged = currentUserIdRef.current !== null && currentUserIdRef.current !== next.user.id;
+    currentUserIdRef.current = next.user.id;
     setBundle(next);
+    setAuthNotice(null);
+    if (userChanged) {
+      setWorkspaceError(null);
+      setErrorMsg(null);
+      setProvenanceRecord(null);
+      setSchemaDrawerOpen(false);
+      setNotificationsOpen(false);
+      setMobileNavOpen(false);
+      setActiveTab(next.user.isPlatformOwner ? activeTab : activeTab === 'admin' ? 'dashboards' : activeTab);
+      setActiveDatasetId(next.datasets[0]?.id ?? '');
+      return;
+    }
     if (!next.user.isPlatformOwner) {
       setActiveTab((prev) => (prev === 'admin' ? 'dashboards' : prev));
     }
@@ -568,6 +606,15 @@ export function App() {
       return next.datasets[0]?.id ?? '';
     });
   };
+
+  useEffect(() => {
+    registerUnauthorizedHandler(() => {
+      clearClientWorkspaceState('Your session expired or was signed out. Please sign in again.', 'login');
+    });
+    return () => {
+      registerUnauthorizedHandler(null);
+    };
+  }, []);
 
   useEffect(() => {
     if (shareToken) return;
@@ -680,14 +727,7 @@ export function App() {
     } catch {
       // clear local state even if network fails
     }
-    authOverrideRef.current = false;
-    setBundle(null);
-    setActiveDatasetId('');
-    setWorkspaceError(null);
-    if (window.location.hash) {
-      window.history.replaceState(null, '', window.location.pathname + window.location.search);
-    }
-    setShowMarketing(true);
+    clearClientWorkspaceState(null, 'login');
   };
 
   if (shareToken) {
@@ -695,7 +735,13 @@ export function App() {
   }
 
   if (showMarketing) {
-    return <MarketingView onEnterWorkspace={handleEnterWorkspace} />;
+    return (
+      <MarketingView
+        initialAuthTab={marketingAuthTab}
+        authNotice={authNotice}
+        onEnterWorkspace={handleEnterWorkspace}
+      />
+    );
   }
 
   if (loading && !bundle) {
@@ -714,21 +760,32 @@ export function App() {
       <div className="min-h-screen bg-[#F7F8FA] text-slate-900 flex items-center justify-center p-6">
         <div className="max-w-md w-full rounded-xl border border-slate-200 bg-white p-8 text-center space-y-4 shadow-sm">
           <DataraLogo />
-          <p className="text-sm text-red-700">{errorMsg ?? 'Workspace could not be loaded.'}</p>
+          <p className="text-sm text-red-700">{errorMsg ?? 'Your workspace session could not be restored.'}</p>
           <div className="flex justify-center gap-3">
             <button
               type="button"
-              onClick={() => handleEnterWorkspace()}
+              onClick={() => clearClientWorkspaceState(null, 'login')}
               className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer"
             >
-              Retry Connection
+              Sign In
             </button>
             <button
               type="button"
-              onClick={() => setShowMarketing(true)}
+              onClick={async () => {
+                setLoading(true);
+                setErrorMsg(null);
+                try {
+                  const res = await dataraApi.bootstrap();
+                  applyBundle(res);
+                } catch (err) {
+                  setErrorMsg(err instanceof Error ? err.message : 'No active session found.');
+                } finally {
+                  setLoading(false);
+                }
+              }}
               className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
             >
-              Back to Home
+              Retry Session Check
             </button>
           </div>
         </div>
@@ -1076,14 +1133,18 @@ export function App() {
                 </button>
               </div>
             )}
-            <ErrorBoundary scope="view" onResetHome={() => setActiveTab('dashboards')}>
+            <ErrorBoundary
+              key={`${bundle.user.id}:${bundle.activeWorkspaceId}`}
+              scope="view"
+              onResetHome={() => setActiveTab('dashboards')}
+            >
             <Suspense
               fallback={
                 <div className="py-12 text-center text-xs text-slate-500">Loading workspace view…</div>
               }
             >
               <motion.div
-                key={activeTab}
+                key={`${bundle.user.id}:${bundle.activeWorkspaceId}:${activeTab}`}
                 initial={{ opacity: 0, y: 4 }}
                 animate={{ opacity: 1, y: 0 }}
                 transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}

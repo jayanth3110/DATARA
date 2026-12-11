@@ -12,6 +12,7 @@ import type {
 } from '../types/datara';
 
 let inMemoryAuthToken: string | null = null;
+let unauthorizedHandler: (() => void) | null = null;
 
 export function setAuthToken(token: string | null): void {
   inMemoryAuthToken = token;
@@ -19,6 +20,10 @@ export function setAuthToken(token: string | null): void {
 
 export function getAuthToken(): string | null {
   return inMemoryAuthToken;
+}
+
+export function registerUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
 }
 
 function formatApiError(rawError: unknown, status: number): string {
@@ -78,6 +83,15 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
     throw new Error('Server returned an empty response.');
   }
   if (!res.ok) {
+    const isAuthOrBootstrap =
+      url.startsWith('/api/auth/') ||
+      url === '/api/bootstrap' ||
+      url.startsWith('/api/shared/') ||
+      url === '/api/health';
+    if (res.status === 401 && !isAuthOrBootstrap) {
+      setAuthToken(null);
+      unauthorizedHandler?.();
+    }
     const errPayload = (data as { error?: unknown })?.error;
     throw new Error(formatApiError(errPayload, res.status));
   }

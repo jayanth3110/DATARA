@@ -255,20 +255,40 @@ const FORECAST_BASE: ForecastPoint[] = [
 ];
 
 interface MarketingViewProps {
+  initialAuthTab?: 'register' | 'login' | 'otp';
+  authNotice?: string | null;
   onEnterWorkspace: (bundle?: WorkspaceBundle, selectedPlan?: 'Free' | 'Pro' | 'Business') => void | Promise<void>;
 }
 
-export const MarketingView: React.FC<MarketingViewProps> = ({ onEnterWorkspace }) => {
-  const [authTab, setAuthTab] = useState<'register' | 'login' | 'otp'>('register');
+export const MarketingView: React.FC<MarketingViewProps> = ({
+  initialAuthTab = 'register',
+  authNotice = null,
+  onEnterWorkspace,
+}) => {
+  const [authTab, setAuthTab] = useState<'register' | 'login' | 'otp'>(initialAuthTab);
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [otpCode, setOtpCode] = useState('');
   const [previewOtp, setPreviewOtp] = useState<string | null>(null);
   const [authLoading, setAuthLoading] = useState(false);
-  const [authError, setAuthError] = useState<string | null>(null);
+  const [otpLoading, setOtpLoading] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(authNotice);
   const [authSuccess, setAuthSuccess] = useState<string | null>(null);
   const [otpAvailable, setOtpAvailable] = useState<boolean>(true);
+
+  useEffect(() => {
+    setAuthTab(initialAuthTab);
+  }, [initialAuthTab]);
+
+  useEffect(() => {
+    if (authNotice) {
+      setAuthError(authNotice);
+      setAuthTab('login');
+      const el = document.getElementById('access');
+      if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }, [authNotice]);
 
   useEffect(() => {
     let active = true;
@@ -313,20 +333,24 @@ export const MarketingView: React.FC<MarketingViewProps> = ({ onEnterWorkspace }
 
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (authLoading) return;
     setAuthError(null);
     setAuthSuccess(null);
     setAuthLoading(true);
     try {
       let bundle: WorkspaceBundle;
       if (authTab === 'register') {
-        bundle = await dataraApi.register({ name, email, password });
+        bundle = await dataraApi.register({ name: name.trim(), email: email.trim(), password });
       } else if (authTab === 'login') {
-        bundle = await dataraApi.login({ email, password });
+        bundle = await dataraApi.login({ email: email.trim(), password });
       } else {
-        bundle = await dataraApi.verifyOtp(email, otpCode);
+        bundle = await dataraApi.verifyOtp(email.trim(), otpCode.trim());
       }
+      setPassword('');
+      setOtpCode('');
+      setPreviewOtp(null);
       setAuthSuccess('Workspace session verified. Entering Datara...');
-      onEnterWorkspace(bundle);
+      await onEnterWorkspace(bundle);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Authentication failed.');
     } finally {
@@ -335,18 +359,22 @@ export const MarketingView: React.FC<MarketingViewProps> = ({ onEnterWorkspace }
   };
 
   const handleSendOtp = async () => {
+    if (otpLoading || authLoading) return;
     setAuthError(null);
     setAuthSuccess(null);
     if (!email.trim()) {
       setAuthError('Enter your account email before requesting an OTP code.');
       return;
     }
+    setOtpLoading(true);
     try {
-      const res = await dataraApi.requestOtp(email);
+      const res = await dataraApi.requestOtp(email.trim());
       setPreviewOtp(res.previewCode ?? null);
       setAuthSuccess(res.message || '6-digit verification code issued.');
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Could not send OTP.');
+    } finally {
+      setOtpLoading(false);
     }
   };
 
@@ -1098,11 +1126,11 @@ export const MarketingView: React.FC<MarketingViewProps> = ({ onEnterWorkspace }
                         <div className="flex flex-col sm:flex-row gap-2">
                           <button
                             type="button"
-                            disabled={!otpAvailable}
+                            disabled={!otpAvailable || otpLoading || authLoading}
                             onClick={handleSendOtp}
                             className="rounded-lg border border-emerald-600 bg-white px-4 py-2.5 text-xs font-medium text-emerald-700 hover:bg-emerald-50 disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap cursor-pointer"
                           >
-                            Request 6-Digit Code
+                            {otpLoading ? 'Sending…' : 'Request 6-Digit Code'}
                           </button>
                           <input
                             type="text"
