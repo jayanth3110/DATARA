@@ -636,6 +636,8 @@ export const WorkspaceAccountView: React.FC<WorkspaceAccountViewProps> = ({
               <div className="flex flex-wrap gap-2">
                 <input
                   type="password"
+                  name="platform-owner-setup-key"
+                  autoComplete="off"
                   disabled={busy}
                   placeholder="Optional setup secret"
                   value={ownerClaimKey}
@@ -673,6 +675,7 @@ export const WorkspaceAccountView: React.FC<WorkspaceAccountViewProps> = ({
                     type="button"
                     onClick={() => {
                       setAuthMode(m);
+                      setAuthPassword('');
                       setPreviewOtp(null);
                       setOtpCode('');
                       setErrorMsg(null);
@@ -722,8 +725,10 @@ export const WorkspaceAccountView: React.FC<WorkspaceAccountViewProps> = ({
             >
               {authMode === 'register' && (
                 <input
+                  name="name"
                   type="text"
                   required
+                  autoComplete="name"
                   disabled={busy}
                   placeholder="Full Name"
                   value={authName}
@@ -732,8 +737,10 @@ export const WorkspaceAccountView: React.FC<WorkspaceAccountViewProps> = ({
                 />
               )}
               <input
+                name="email"
                 type="email"
                 required
+                autoComplete="email"
                 disabled={busy}
                 placeholder="Email address (e.g. elena@datara.io)"
                 value={authEmail}
@@ -746,9 +753,12 @@ export const WorkspaceAccountView: React.FC<WorkspaceAccountViewProps> = ({
               />
               {authMode !== 'otp' ? (
                 <input
+                  key={`ws-auth-password-${authMode}`}
+                  name="password"
                   type="password"
                   required
                   minLength={authMode === 'register' ? 6 : 1}
+                  autoComplete={authMode === 'register' ? 'new-password' : 'current-password'}
                   disabled={busy}
                   placeholder={authMode === 'register' ? 'Password (min 6 characters)' : 'Password'}
                   value={authPassword}

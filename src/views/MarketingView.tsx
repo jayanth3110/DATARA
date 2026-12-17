@@ -1059,6 +1059,9 @@ export const MarketingView: React.FC<MarketingViewProps> = ({
                         type="button"
                         onClick={() => {
                           setAuthTab(key);
+                          setPassword('');
+                          setOtpCode('');
+                          setPreviewOtp(null);
                           setAuthError(null);
                           setAuthSuccess(null);
                         }}
@@ -1076,10 +1079,13 @@ export const MarketingView: React.FC<MarketingViewProps> = ({
                   <form onSubmit={handleAuthSubmit} className="space-y-4 text-xs">
                     {authTab === 'register' && (
                       <div>
-                        <label className="block font-medium text-slate-700 mb-1">Full Name</label>
+                        <label htmlFor="marketing-auth-name" className="block font-medium text-slate-700 mb-1">Full Name</label>
                         <input
+                          id="marketing-auth-name"
+                          name="name"
                           type="text"
                           required
+                          autoComplete="name"
                           placeholder="Alex Mercer"
                           value={name}
                           onChange={(e) => setName(e.target.value)}
@@ -1089,10 +1095,13 @@ export const MarketingView: React.FC<MarketingViewProps> = ({
                     )}
 
                     <div>
-                      <label className="block font-medium text-slate-700 mb-1">Work Email</label>
+                      <label htmlFor="marketing-auth-email" className="block font-medium text-slate-700 mb-1">Work Email</label>
                       <input
+                        id="marketing-auth-email"
+                        name="email"
                         type="email"
                         required
+                        autoComplete="email"
                         placeholder="name@company.com"
                         value={email}
                         onChange={(e) => setEmail(e.target.value)}
@@ -1102,13 +1111,17 @@ export const MarketingView: React.FC<MarketingViewProps> = ({
 
                     {authTab !== 'otp' ? (
                       <div>
-                        <label className="block font-medium text-slate-700 mb-1">
-                          Password (min 6 characters)
+                        <label htmlFor={`marketing-auth-password-${authTab}`} className="block font-medium text-slate-700 mb-1">
+                          {authTab === 'register' ? 'Password (min 6 characters)' : 'Password'}
                         </label>
                         <input
+                          key={`marketing-auth-password-${authTab}`}
+                          id={`marketing-auth-password-${authTab}`}
+                          name="password"
                           type="password"
                           required
-                          minLength={6}
+                          minLength={authTab === 'register' ? 6 : 1}
+                          autoComplete={authTab === 'register' ? 'new-password' : 'current-password'}
                           placeholder="••••••••"
                           value={password}
                           onChange={(e) => setPassword(e.target.value)}

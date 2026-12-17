@@ -11,11 +11,34 @@ import type {
   WorkspaceRole,
 } from '../types/datara';
 
-let inMemoryAuthToken: string | null = null;
+const SESSION_STORAGE_KEY = 'datara_session_token';
+
+function readStoredSessionToken(): string | null {
+  try {
+    return window.sessionStorage.getItem(SESSION_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredSessionToken(token: string | null): void {
+  try {
+    if (token) {
+      window.sessionStorage.setItem(SESSION_STORAGE_KEY, token);
+    } else {
+      window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors in restricted iframe environments
+  }
+}
+
+let inMemoryAuthToken: string | null = readStoredSessionToken();
 let unauthorizedHandler: (() => void) | null = null;
 
 export function setAuthToken(token: string | null): void {
   inMemoryAuthToken = token;
+  writeStoredSessionToken(token);
 }
 
 export function getAuthToken(): string | null {
@@ -47,7 +70,13 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
     'X-Requested-With': 'DataraClient',
     ...((options.headers as Record<string, string>) ?? {}),
   };
-  if (inMemoryAuthToken) {
+  const isUnauthenticatedAuthEntry =
+    url === '/api/auth/login' ||
+    url === '/api/auth/register' ||
+    url === '/api/auth/demo' ||
+    url === '/api/auth/request-otp' ||
+    url === '/api/auth/verify-otp';
+  if (inMemoryAuthToken && !isUnauthenticatedAuthEntry) {
     headers.Authorization = `Bearer ${inMemoryAuthToken}`;
   }
   const controller = new AbortController();
@@ -88,9 +117,13 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
       url === '/api/bootstrap' ||
       url.startsWith('/api/shared/') ||
       url === '/api/health';
-    if (res.status === 401 && !isAuthOrBootstrap) {
-      setAuthToken(null);
-      unauthorizedHandler?.();
+    if (res.status === 401) {
+      if (url === '/api/bootstrap') {
+        setAuthToken(null);
+      } else if (!isAuthOrBootstrap) {
+        setAuthToken(null);
+        unauthorizedHandler?.();
+      }
     }
     const errPayload = (data as { error?: unknown })?.error;
     throw new Error(formatApiError(errPayload, res.status));

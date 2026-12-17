@@ -260,7 +260,66 @@ async function runTests(): Promise<void> {
     assert.equal(bundleA.user.isPlatformOwner, false, 'Regular user must not be Platform Owner');
     assert.equal(bundleA.workspaces.length, 1);
     assert.equal(bundleA.workspaces[0].members.length, 1);
-    console.log('✓ Scenario 1: New user starts with 100% clean empty private workspace');
+
+    // Immediate login right after registration + page-reload (/api/bootstrap) simulation
+    const immediateLoginA = await apiReq<{ token: string; bundle: WorkspaceBundle }>('/api/auth/login', {
+      method: 'POST',
+      body: { email: 'alice@example.com', password: 'StrongPassword123!' },
+    });
+    assert.equal(immediateLoginA.status, 200, 'Immediate login right after registration must succeed');
+    assert.ok(immediateLoginA.data.token);
+    const immediateReloadCookie = extractSessionCookiePair(immediateLoginA.headers);
+    const reloadBootstrapToken = await apiReq<WorkspaceBundle>('/api/bootstrap', { token: immediateLoginA.data.token });
+    assert.equal(reloadBootstrapToken.status, 200, 'Reload bootstrap with token must succeed');
+    const reloadBootstrapCookie = await apiReq<WorkspaceBundle>('/api/bootstrap', { cookie: immediateReloadCookie });
+    assert.equal(reloadBootstrapCookie.status, 200, 'Reload bootstrap with cookie must succeed');
+    assert.equal((await apiReq('/api/auth/logout', { method: 'POST', token: immediateLoginA.data.token })).status, 200);
+
+    // Email case normalization, whitespace handling, malformed payloads, and generic unknown-email 401
+    const normReg = await apiReq<{ token: string; bundle: WorkspaceBundle }>('/api/auth/register', {
+      method: 'POST',
+      body: {
+        name: 'Case Whitespace User',
+        email: '  Mixed.Case.User@Example.COM  ',
+        password: 'NormPassword!2026',
+        timezone: 'Asia/Kolkata',
+      },
+    });
+    assert.equal(normReg.status, 201);
+    assert.equal(normReg.data.bundle.user.email, 'mixed.case.user@example.com');
+    const normLogin = await apiReq<{ token: string; bundle: WorkspaceBundle }>('/api/auth/login', {
+      method: 'POST',
+      body: { email: '   MIXED.case.user@example.com ', password: 'NormPassword!2026' },
+    });
+    assert.equal(normLogin.status, 200, 'Email lookup must be case-insensitive and whitespace-trimmed');
+
+    // Existing seeded scrypt account password compatibility
+    const seededCompatLogin = await apiReq<{ token: string; bundle: WorkspaceBundle }>('/api/auth/login', {
+      method: 'POST',
+      body: { email: 'elena@datara.io', password: 'DataraExec2026!' },
+    });
+    assert.equal(seededCompatLogin.status, 200, 'Pre-existing scrypt password hashes must remain compatible');
+
+    // Missing or malformed (including non-string) auth payloads must return 400, never 500
+    assert.equal((await apiReq('/api/auth/login', { method: 'POST', body: {} })).status, 400);
+    assert.equal((await apiReq('/api/auth/login', { method: 'POST', body: { email: '   ', password: 'x' } })).status, 400);
+    assert.equal(
+      (await apiReq('/api/auth/login', { method: 'POST', body: { email: { $ne: '' }, password: ['bad'] } })).status,
+      400
+    );
+    assert.equal(
+      (await apiReq('/api/auth/register', { method: 'POST', body: { name: 123, email: null, password: {} } })).status,
+      400
+    );
+
+    // Unknown email must return identical generic 401 without revealing account existence
+    const unknownLogin = await apiReq<{ error?: string }>('/api/auth/login', {
+      method: 'POST',
+      body: { email: 'nonexistent-user@example.com', password: 'SomePassword123!' },
+    });
+    assert.equal(unknownLogin.status, 401);
+    assert.equal(unknownLogin.data.error, 'Invalid email or password.');
+    console.log('✓ Scenario 1: Clean empty workspace, immediate login, reload bootstrap, normalization & malformed payload checks passed');
 
     // 4. Scenario 2: Upload dataset + Dashboard Sync + Logout + Re-Login Persistence + Deterministic Math Check
     const wsIdA = bundleA.activeWorkspaceId;
@@ -346,6 +405,28 @@ async function runTests(): Promise<void> {
     const staleBootstrap = await apiReq('/api/bootstrap', { token: tokenA });
     assert.equal(staleBootstrap.status, 401, 'Session must be rejected after logout');
 
+    // Invalid password must return 401 and issue no session
+    const badLoginAlice = await apiReq<{ token?: string }>('/api/auth/login', {
+      method: 'POST',
+      body: { email: 'alice@example.com', password: 'IncorrectPassword!' },
+    });
+    assert.equal(badLoginAlice.status, 401);
+    assert.equal(badLoginAlice.data.token, undefined);
+
+    // HTTPS Origin login must emit HttpOnly; Secure; SameSite=None; Partitioned cookie
+    const httpsLogin = await apiReq<{ token: string; bundle: WorkspaceBundle }>('/api/auth/login', {
+      method: 'POST',
+      origin: 'https://ais-pre-example.run.app',
+      body: { email: 'alice@example.com', password: 'StrongPassword123!', timezone: 'Asia/Kolkata' },
+    });
+    assert.equal(httpsLogin.status, 200);
+    const httpsCookieHeader = httpsLogin.headers.get('set-cookie') ?? '';
+    assert.ok(httpsCookieHeader.includes('HttpOnly'), 'HTTPS cookie must include HttpOnly');
+    assert.ok(httpsCookieHeader.includes('Secure'), 'HTTPS cookie must include Secure');
+    assert.ok(httpsCookieHeader.includes('SameSite=None'), 'HTTPS cookie must include SameSite=None');
+    assert.ok(httpsCookieHeader.includes('Partitioned'), 'HTTPS cookie must include Partitioned');
+    const httpsCookiePair = extractSessionCookiePair(httpsLogin.headers);
+
     // Re-login Alice -> must preserve dataset & dashboard AND set isFirstLogin = false
     const loginResA = await apiReq<{ token: string; bundle: WorkspaceBundle }>('/api/auth/login', {
       method: 'POST',
@@ -355,6 +436,13 @@ async function runTests(): Promise<void> {
     let tokenA2 = loginResA.data.token;
     const cookieA2 = extractSessionCookiePair(loginResA.headers);
     assert.ok(cookieA2, 'Login must issue session cookie');
+
+    // Logout with tokenA2 + older httpsCookiePair must revoke both sessions cleanly
+    assert.equal(
+      (await apiReq('/api/auth/logout', { method: 'POST', token: httpsLogin.data.token, cookie: httpsCookiePair })).status,
+      200
+    );
+    assert.equal((await apiReq('/api/bootstrap', { token: httpsLogin.data.token })).status, 401);
 
     const cookieBootstrap = await apiReq<WorkspaceBundle>('/api/bootstrap', { cookie: cookieA2 });
     assert.equal(cookieBootstrap.status, 200, 'Cookie-only authenticated GET must succeed over HTTP');
@@ -636,7 +724,56 @@ async function runTests(): Promise<void> {
     assert.equal(ownerPostRestart.status, 200);
     assert.equal(ownerPostRestart.data.bundle.user.isPlatformOwner, true);
     ownerToken = ownerPostRestart.data.token;
-    console.log('✓ Server restart persistence, fail-closed missing/wrong key protection, and post-restart isolation verified');
+
+    // Normalized user also persists across restart
+    const normPostRestart = await apiReq<{ token: string; bundle: WorkspaceBundle }>('/api/auth/login', {
+      method: 'POST',
+      body: { email: 'mixed.case.user@example.com', password: 'NormPassword!2026' },
+    });
+    assert.equal(normPostRestart.status, 200, 'Normalized registered account must persist across restart');
+
+    // Separate ephemeral instance check (simulates 2 independent Cloud Run containers without shared DB)
+    const instanceBDir = fs.mkdtempSync(path.join(os.tmpdir(), 'datara-verify-instb-'));
+    const instanceBPort = await getFreePort();
+    const instanceBProc = spawn(tsxBin, ['server.ts'], {
+      cwd: process.cwd(),
+      env: {
+        ...process.env,
+        PORT: String(instanceBPort),
+        NODE_ENV: 'production',
+        DATARA_DATA_DIR: instanceBDir,
+        DATA_ENCRYPTION_KEY: TEST_ENCRYPTION_KEY,
+        PLATFORM_OWNER_EMAIL: OWNER_EMAIL,
+        ALLOW_TEST_OTP_PREVIEW: 'false',
+      },
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    try {
+      const instBDeadline = Date.now() + 15000;
+      while (Date.now() < instBDeadline) {
+        try {
+          const h = await fetch(`http://127.0.0.1:${instanceBPort}/api/health`);
+          if (h.ok) break;
+        } catch {
+          // wait
+        }
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      const crossInstLogin = await fetch(`http://127.0.0.1:${instanceBPort}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'DataraClient' },
+        body: JSON.stringify({ email: 'alice@example.com', password: 'StrongPassword123!' }),
+      });
+      assert.equal(
+        crossInstLogin.status,
+        401,
+        'Confirmed architectural constraint: separate ephemeral instance without shared DB cannot see Instance A user'
+      );
+    } finally {
+      await stopChildServer(instanceBProc);
+      fs.rmSync(instanceBDir, { recursive: true, force: true });
+    }
+    console.log('✓ Server restart persistence, fail-closed missing/wrong key protection, post-restart isolation & multi-instance boundary verified');
 
     // 9. OTP Delivery Hardening (without SMTP_WEBHOOK_URL & ALLOW_TEST_OTP_PREVIEW=false -> 503, no leaked code)
     const otpReq = await apiReq<{ previewCode?: string; error?: string }>('/api/auth/request-otp', {

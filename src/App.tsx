@@ -34,7 +34,7 @@ import { ProvenanceModal } from './components/ProvenanceModal';
 import { DatasetInspectorDrawer } from './components/DatasetInspectorDrawer';
 import { DataraChart } from './components/DataraChart';
 import { buildPersonalizedGreeting } from './utils/greeting';
-import { dataraApi, registerUnauthorizedHandler, setAuthToken } from './services/apiClient';
+import { dataraApi, getAuthToken, registerUnauthorizedHandler, setAuthToken } from './services/apiClient';
 import {
   calculateKPI,
   computeAggregation,
@@ -730,8 +730,25 @@ export function App() {
     clearClientWorkspaceState(null, 'login');
   };
 
+  const hasWorkspaceRouteHint = useMemo(() => {
+    if (getAuthToken()) return true;
+    const hash = window.location.hash.replace(/^#/, '');
+    return [...NAV_GROUPS.flatMap((g) => g.items.map((i) => i.id)), 'admin'].includes(hash as AppTab);
+  }, []);
+
   if (shareToken) {
     return <SharedDashboardView token={shareToken} />;
+  }
+
+  if (loading && !bundle && (!showMarketing || hasWorkspaceRouteHint)) {
+    return (
+      <div className="min-h-screen bg-[#F7F8FA] text-slate-900 flex items-center justify-center p-6">
+        <div className="text-center space-y-3">
+          <DataraLogo />
+          <p className="text-xs text-slate-600">Connecting to Datara Deterministic Engine…</p>
+        </div>
+      </div>
+    );
   }
 
   if (showMarketing) {
@@ -741,17 +758,6 @@ export function App() {
         authNotice={authNotice}
         onEnterWorkspace={handleEnterWorkspace}
       />
-    );
-  }
-
-  if (loading && !bundle) {
-    return (
-      <div className="min-h-screen bg-[#F7F8FA] text-slate-900 flex items-center justify-center p-6">
-        <div className="text-center space-y-3">
-          <DataraLogo />
-          <p className="text-xs text-slate-600">Connecting to Datara Deterministic Engine…</p>
-        </div>
-      </div>
     );
   }
 

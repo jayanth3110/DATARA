@@ -172,11 +172,11 @@ function saveSessions(): void {
     const serialized = JSON.stringify(active);
     const { configured, key } = getEncryptionKeyInfo();
     const diskText = configured && key ? JSON.stringify(encryptStringAtRest(serialized, key)) : serialized;
-    const tmpPath = `${SESSIONS_PATH}.tmp`;
+    const tmpPath = `${SESSIONS_PATH}.${process.pid}.${crypto.randomUUID()}.tmp`;
     fs.writeFileSync(tmpPath, diskText, 'utf8');
     fs.renameSync(tmpPath, SESSIONS_PATH);
-  } catch {
-    // non-fatal session snapshot error
+  } catch (err) {
+    console.error('[Datara Sessions] Failed to persist sessions file:', err);
   }
 }
 
@@ -204,7 +204,12 @@ function revokeUserSessions(userId: string): void {
 function isHttpsRequest(req: Request): boolean {
   if (req.secure) return true;
   const proto = String(req.headers['x-forwarded-proto'] ?? '').split(',')[0].trim().toLowerCase();
-  return proto === 'https';
+  if (proto === 'https') return true;
+  const origin = String(req.headers.origin ?? '').toLowerCase();
+  if (origin.startsWith('https://')) return true;
+  const referer = String(req.headers.referer ?? '').toLowerCase();
+  if (referer.startsWith('https://')) return true;
+  return false;
 }
 
 function setSessionCookie(req: Request, res: Response, token: string): void {
@@ -419,7 +424,7 @@ function saveStore(targetStore: DataraStore): void {
   const serialized = JSON.stringify(targetStore);
   const { configured, key } = getEncryptionKeyInfo();
   const diskText = configured && key ? JSON.stringify(encryptStringAtRest(serialized, key)) : serialized;
-  const tmpPath = `${STORE_PATH}.tmp`;
+  const tmpPath = `${STORE_PATH}.${process.pid}.${crypto.randomUUID()}.tmp`;
   fs.writeFileSync(tmpPath, diskText, 'utf8');
   fs.renameSync(tmpPath, STORE_PATH);
 }
@@ -999,21 +1004,35 @@ async function startServer() {
 
   // Auth Routes
   app.post('/api/auth/register', authRateLimiter, (req, res) => {
-    const { name, email, password, roleTitle, plan, timezone } = req.body as {
-      name?: string;
-      email?: string;
-      password?: string;
-      roleTitle?: string;
+    const body = (req.body ?? {}) as {
+      name?: unknown;
+      email?: unknown;
+      password?: unknown;
+      roleTitle?: unknown;
       plan?: Workspace['plan'];
-      timezone?: string;
+      timezone?: unknown;
     };
+    const name = typeof body.name === 'string' ? body.name : '';
+    const email = typeof body.email === 'string' ? body.email : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+    const roleTitle = typeof body.roleTitle === 'string' ? body.roleTitle : undefined;
+    const plan = body.plan;
+    const timezone = typeof body.timezone === 'string' ? body.timezone : undefined;
+
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (!name?.trim() || !email?.trim() || !emailRegex.test(email.trim()) || !password || password.length < 6) {
-      res.status(400).json({ error: 'Name, valid email, and password (min 6 chars) are required.' });
+    if (
+      !name.trim() ||
+      !email.trim() ||
+      !emailRegex.test(email.trim()) ||
+      !password ||
+      password.length < 6 ||
+      password.length > 512
+    ) {
+      res.status(400).json({ error: 'Name, valid email, and password (6–512 chars) are required.' });
       return;
     }
     const cleanEmail = email.trim().toLowerCase();
-    if (store.users.some((u) => u.email.toLowerCase() === cleanEmail)) {
+    if (store.users.some((u) => (u.email ?? '').trim().toLowerCase() === cleanEmail)) {
       res.status(409).json({ error: 'An account with this email already exists.' });
       return;
     }
@@ -1091,8 +1110,11 @@ async function startServer() {
   });
 
   app.post('/api/auth/login', authRateLimiter, (req, res) => {
-    const { email, password, timezone } = req.body as { email?: string; password?: string; timezone?: string };
-    if (!email?.trim() || !password) {
+    const body = (req.body ?? {}) as { email?: unknown; password?: unknown; timezone?: unknown };
+    const email = typeof body.email === 'string' ? body.email : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+    const timezone = typeof body.timezone === 'string' ? body.timezone : undefined;
+    if (!email.trim() || !password || password.length > 512) {
       res.status(400).json({ error: 'Email and password are required.' });
       return;
     }
@@ -1108,14 +1130,17 @@ async function startServer() {
       res.status(429).json({ error: 'Account temporarily locked due to repeated failed sign-in attempts. Please wait 5 minutes.' });
       return;
     }
-    const user = store.users.find((u) => u.email.toLowerCase() === cleanEmail);
+    const user = store.users.find((u) => (u.email ?? '').trim().toLowerCase() === cleanEmail);
     if (!user || !verifyPassword(password, user.passwordSalt, user.passwordHash)) {
       const nextCount = (failState?.count ?? 0) + 1;
       loginFailures.set(cleanEmail, {
         count: nextCount,
         lockUntil: nextCount >= 5 ? Date.now() + 5 * 60 * 1000 : 0,
       });
-      recordServerError(req, 401, `Failed login attempt for ${cleanEmail}`);
+      const internalReason = !user
+        ? 'account not present in instance store'
+        : 'password verification failed';
+      recordServerError(req, 401, `Failed login attempt for ${cleanEmail} (${internalReason})`);
       res.status(401).json({ error: 'Invalid email or password.' });
       return;
     }
@@ -1138,8 +1163,9 @@ async function startServer() {
   });
 
   app.post('/api/auth/request-otp', otpRateLimiter, async (req, res) => {
-    const { email } = req.body as { email?: string };
-    if (!email?.trim()) {
+    const rawEmail = (req.body as { email?: unknown } | undefined)?.email;
+    const email = typeof rawEmail === 'string' ? rawEmail : '';
+    if (!email.trim()) {
       res.status(400).json({ error: 'Email is required.' });
       return;
     }
@@ -1154,7 +1180,7 @@ async function startServer() {
       return;
     }
 
-    const user = store.users.find((u) => u.email.toLowerCase() === cleanEmail);
+    const user = store.users.find((u) => (u.email ?? '').trim().toLowerCase() === cleanEmail);
     if (!user || user.accountStatus === 'Suspended') {
       // Avoid enumerating users when sending real OTP emails
       res.json({ message: 'If an active account exists for this email, a verification code has been issued.' });
@@ -1193,15 +1219,17 @@ async function startServer() {
   });
 
   app.post('/api/auth/verify-otp', otpRateLimiter, (req, res) => {
-    const { email, code, timezone } = req.body as { email?: string; code?: string; timezone?: string };
-    const cleanEmail = (email ?? '').trim().toLowerCase();
+    const body = (req.body ?? {}) as { email?: unknown; code?: unknown; timezone?: unknown };
+    const cleanEmail = (typeof body.email === 'string' ? body.email : '').trim().toLowerCase();
+    const code = typeof body.code === 'string' ? body.code : '';
+    const timezone = typeof body.timezone === 'string' ? body.timezone : undefined;
     const record = otpStore.get(cleanEmail);
     if (!record || record.expiresAt < Date.now()) {
       otpStore.delete(cleanEmail);
       res.status(401).json({ error: 'Invalid or expired verification code.' });
       return;
     }
-    if (record.code !== String(code ?? '').trim()) {
+    if (record.code !== code.trim()) {
       record.attempts += 1;
       if (record.attempts >= 5) {
         otpStore.delete(cleanEmail);
@@ -1212,7 +1240,7 @@ async function startServer() {
       return;
     }
     otpStore.delete(cleanEmail);
-    const user = store.users.find((u) => u.email.toLowerCase() === cleanEmail);
+    const user = store.users.find((u) => (u.email ?? '').trim().toLowerCase() === cleanEmail);
     if (!user) {
       res.status(404).json({ error: 'Account not found.' });
       return;
@@ -1270,6 +1298,11 @@ async function startServer() {
         return;
       }
       sessions.delete(auth.session.tokenHash);
+      const cookies = parseCookies(req.headers.cookie);
+      const cookieToken = cookies[SESSION_COOKIE_NAME];
+      if (cookieToken && isSameOriginMutationAllowed(req)) {
+        sessions.delete(hashSessionToken(cookieToken));
+      }
       saveSessions();
     }
     clearSessionCookie(req, res);
