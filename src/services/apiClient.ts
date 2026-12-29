@@ -132,6 +132,9 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
 }
 
 export const dataraApi = {
+  exportArchive: (password: string) => apiFetch<unknown>('/api/admin/export', {
+    method: 'POST', body: JSON.stringify({password})
+  }),
   health: () =>
     apiFetch<{
       ok: boolean;

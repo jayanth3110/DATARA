@@ -145,6 +145,29 @@ export const PlatformAdminView: React.FC<PlatformAdminViewProps> = ({
     }
   };
 
+  const [exportPassword,setExportPassword] = useState('');
+  const downloadArchive = async () => {
+    setBusy(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const encrypted = await dataraApi.exportArchive(exportPassword);
+      const blob = new Blob([JSON.stringify(encrypted)], {type:'application/json'});
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'datara-full-' + Date.now() + '.enc.json';
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url),60000);
+      setStatusMsg('Download requested. Check your downloads and verify the archive before migration.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Export failed.');
+    } finally {
+      setExportPassword('');
+      setBusy(false);
+    }
+  };
+
   const handleCreateBackup = async () => {
     setBusy(true);
     setErrorMsg(null);
@@ -617,9 +640,20 @@ export const PlatformAdminView: React.FC<PlatformAdminViewProps> = ({
       {/* BACKUPS TAB */}
       {overview && subTab === 'backups' && (
         <div className="space-y-4">
+            <section className="space-y-3 rounded-xl border border-slate-200 p-4">
+              <h3 className="text-sm font-semibold">Full database export</h3>
+              <p className="text-xs text-slate-600">Includes all workspaces, credentials and active sessions. Store the server encryption key separately. This archive excludes previous snapshots.</p>
+              <input type="password" aria-label="Platform owner password" autoComplete="current-password"
+                placeholder="Owner password" value={exportPassword} onChange={e=>setExportPassword(e.target.value)}
+                className="rounded-lg border px-3 py-2 text-sm" />
+              <button type="button" disabled={busy || !exportPassword} onClick={downloadArchive}
+                className="ml-2 rounded-lg bg-emerald-700 px-4 py-2 text-sm text-white disabled:opacity-50">
+                Download encrypted backup
+              </button>
+            </section>
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-[#F8FAFC] px-5 py-4">
             <div className="text-xs">
-              <h3 className="text-sm font-semibold text-slate-900">Automated Encrypted Snapshots</h3>
+              <h3 className="text-sm font-semibold text-slate-900">Server snapshots</h3>
               <p className="text-slate-600 mt-0.5">
                 Snapshots run automatically every 15 minutes and before restore operations. Checksums use SHA-256.
               </p>

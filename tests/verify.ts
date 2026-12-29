@@ -185,14 +185,14 @@ async function runTests(): Promise<void> {
     TEST_PORT = await getFreePort();
     BASE_URL = `http://127.0.0.1:${TEST_PORT}`;
     console.log(`\n[Verify] Starting isolated test server on port ${TEST_PORT} (DATA_DIR=${tempDataDir})`);
-    const tsxBin = path.resolve(process.cwd(), 'node_modules', '.bin', 'tsx');
+
     const spawnManagedServer = (port: number, envOverrides: Record<string, string>): ChildProcess => {
-      const proc = spawn(tsxBin, ['server.ts'], {
+      const proc = spawn(process.execPath, ['--import', 'tsx', 'server.ts'], {
         cwd: process.cwd(),
         env: {
           ...process.env,
           PORT: String(port),
-          NODE_ENV: 'production',
+          NODE_ENV: 'production', DATABASE_PROVIDER:'json', DATARA_INIT_EMPTY:'true',
           DATARA_DATA_DIR: tempDataDir,
           DATA_ENCRYPTION_KEY: TEST_ENCRYPTION_KEY,
           PLATFORM_OWNER_EMAIL: OWNER_EMAIL,
@@ -379,9 +379,13 @@ async function runTests(): Promise<void> {
     const syncRes = await apiReq<{ bundle: WorkspaceBundle }>(`/api/workspace/${wsIdA}/sync`, {
       method: 'POST',
       token: tokenA,
-      body: { dashboards: [dashA] },
+      body: { dashboards: [dashA], syncVersions: uploadRes.data.bundle.syncVersions },
     });
     assert.equal(syncRes.status, 200);
+    const stale = await apiReq(`/api/workspace/${wsIdA}/sync`, {
+      method:'POST',token:tokenA,body:{dashboards:[],syncVersions:uploadRes.data.bundle.syncVersions}
+    });
+    assert.equal(stale.status,409);
     const serverGeneratedToken = syncRes.data.bundle.dashboards[0].shareToken;
     assert.ok(serverGeneratedToken && serverGeneratedToken.length >= 24, 'Server must enforce strong shareToken');
 
@@ -564,6 +568,7 @@ async function runTests(): Promise<void> {
     );
 
     // Multi-user logout independence: Bob logging out invalidates Bob only; Alice remains logged in
+    assert.equal((await apiReq('/api/admin/export',{method:'POST',token:tokenB,body:{password:'wrong'}})).status,403);
     const bobLogout = await apiReq('/api/auth/logout', { method: 'POST', token: tokenB });
     assert.equal(bobLogout.status, 200);
     assert.equal((await apiReq('/api/bootstrap', { token: tokenB })).status, 401);
@@ -616,6 +621,18 @@ async function runTests(): Promise<void> {
     assert.equal(ownerReg.data.bundle.user.isPlatformOwner, true);
     assert.equal(ownerReg.data.bundle.datasets.length, 0, 'Platform owner personal workspace starts clean too');
 
+    const exportRoute = '/api/admin/export';
+    assert.equal((await apiReq(exportRoute, {method:'POST',token:ownerToken,body:{password:'wrong'}})).status,403);
+    const archiveRes = await apiReq<{encrypted:boolean}>(exportRoute,{method:'POST',token:ownerToken,body:{password:'OwnerStrongPassword999!'}});
+    assert.equal(archiveRes.status,200);
+    assert.equal(archiveRes.data.encrypted,true);
+    const {readArchive} = await import('../server/archive');
+    process.env.DATA_ENCRYPTION_KEY = TEST_ENCRYPTION_KEY;
+    const archive = readArchive(JSON.stringify(archiveRes.data));
+    assert.ok(archive.store.users.some((u:any)=>u.email === OWNER_EMAIL));
+    assert.ok(archive.sessions.some(s=>s.userId === ownerReg.data.bundle.user.id));
+    assert.ok(archive.store.datasets.some((d:any)=>d.id === dsA.id));
+    assert.equal((await apiReq(exportRoute,{method:'POST',token:tokenB,body:{password:'wrong'}})).status,401);
     const adminOverview = await apiReq<PlatformOverviewResponse>('/api/admin/overview', { token: ownerToken });
     assert.equal(adminOverview.status, 200);
     assert.ok(adminOverview.data.users.some((u) => u.email === 'alice@example.com'));
@@ -685,6 +702,17 @@ async function runTests(): Promise<void> {
       );
     };
 
+    const corruptDir = path.join(tempDataDir, 'corrupt');
+    fs.mkdirSync(corruptDir);
+    const damaged = path.join(corruptDir,'datara-store.json');
+    fs.writeFileSync(damaged,'{"users":');
+    const invalid = spawnManagedServer(await getFreePort(),{DATARA_DATA_DIR:corruptDir});
+    const invalidExit = await new Promise<number|null>(resolve=>{
+      const timer = setTimeout(()=>{invalid.kill();resolve(null);},10000);
+      invalid.once('exit',code=>{clearTimeout(timer);resolve(code);});
+    });
+    assert.equal(invalidExit,1);
+    assert.equal(fs.readFileSync(damaged,'utf8'),'{"users":');
     await expectStartupFailure('', 'Missing DATA_ENCRYPTION_KEY');
     await expectStartupFailure('wrong_encryption_key_32_bytes_long', 'Wrong DATA_ENCRYPTION_KEY');
 
@@ -735,12 +763,12 @@ async function runTests(): Promise<void> {
     // Separate ephemeral instance check (simulates 2 independent Cloud Run containers without shared DB)
     const instanceBDir = fs.mkdtempSync(path.join(os.tmpdir(), 'datara-verify-instb-'));
     const instanceBPort = await getFreePort();
-    const instanceBProc = spawn(tsxBin, ['server.ts'], {
+    const instanceBProc = spawn(process.execPath, ['--import', 'tsx', 'server.ts'], {
       cwd: process.cwd(),
       env: {
         ...process.env,
         PORT: String(instanceBPort),
-        NODE_ENV: 'production',
+        NODE_ENV: 'production', DATABASE_PROVIDER:'json', DATARA_INIT_EMPTY:'true',
         DATARA_DATA_DIR: instanceBDir,
         DATA_ENCRYPTION_KEY: TEST_ENCRYPTION_KEY,
         PLATFORM_OWNER_EMAIL: OWNER_EMAIL,

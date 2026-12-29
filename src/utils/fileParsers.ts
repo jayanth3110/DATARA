@@ -32,10 +32,12 @@ function deduplicateHeaders(rawHeaders: string[]): string[] {
 }
 
 function normalizeRows(rawObjects: Record<string, unknown>[], rawHeaders: string[]): { headers: string[]; rows: DataRow[] } {
+  if (rawObjects.length > MAX_PARSED_ROWS || rawHeaders.length > 200) {
+    throw new Error('Import exceeds 50,000 rows or 200 columns. Split the file to avoid losing data.');
+  }
   const safeRawHeaders = rawHeaders.filter((h) => !UNSAFE_COLUMN_KEYS.has(String(h ?? '').trim())).slice(0, 200);
   const headers = deduplicateHeaders(safeRawHeaders);
   const rows: DataRow[] = rawObjects
-    .slice(0, MAX_PARSED_ROWS)
     .filter((obj) => Object.values(obj).some((v) => v !== null && v !== undefined && String(v).trim() !== ''))
     .map((obj) => {
       const out: DataRow = {};

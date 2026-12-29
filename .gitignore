@@ -17,3 +17,8 @@ data/
 *.crt
 *.p12
 *.pfx
+
+*.enc.json
+datara-store.json*
+datara-sessions.json*
+*.dump

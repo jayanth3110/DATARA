@@ -1,4 +1,7 @@
 import 'dotenv/config';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { seal, validateStore, type Archive } from './server/archive';
+import { connect, readState, writeState, transaction, Conflict } from './server/postgres';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -123,7 +126,13 @@ const PLAN_LIMITS: Record<
   Business: { datasets: 250, members: 100, aiRequests: 10000, dashboards: 200, storageMb: 5000 },
 };
 
-const sessions = new Map<string, SessionRecord>();
+const provider = process.env.DATABASE_PROVIDER || 'json';
+if (!['json','postgres'].includes(provider)) throw Error('Invalid DATABASE_PROVIDER');
+const pool = provider === 'postgres' ? connect() : undefined;
+type Context = { store: DataraStore; sessions: Map<string, SessionRecord>; dirty: boolean };
+const requestState = new AsyncLocalStorage<Context>();
+const localSessions = new Map<string, SessionRecord>();
+function currentSessions() { return requestState.getStore()?.sessions ?? localSessions; }
 const otpStore = new Map<string, OTPRecord>();
 const loginFailures = new Map<string, { count: number; lockUntil: number }>();
 
@@ -135,18 +144,19 @@ function loadSessions(): void {
     let list: Array<SessionRecord & { token?: string }> = [];
     if (isEncryptedEnvelope(parsedUnknown)) {
       const { configured, key } = getEncryptionKeyInfo();
-      if (!configured || !key) return;
+      if (!configured || !key) throw Error('Missing session decryption key');
       list = JSON.parse(decryptStringAtRest(parsedUnknown, key)) as Array<SessionRecord & { token?: string }>;
     } else if (Array.isArray(parsedUnknown)) {
       list = parsedUnknown as Array<SessionRecord & { token?: string }>;
-    }
+    } else throw Error('Invalid session file');
+    if (!Array.isArray(list) || list.some(s => !s?.userId || !(s.tokenHash || s.token) || !Number.isFinite(s.createdAt))) throw Error('Invalid sessions');
     const now = Date.now();
     let sawPlaintext = false;
     if (Array.isArray(parsedUnknown)) sawPlaintext = true;
     for (const s of list) {
       const tokenHash = s?.tokenHash || (s?.token ? hashSessionToken(s.token) : '');
       if (tokenHash && s?.userId && now - s.createdAt < SESSION_TTL_MS) {
-        sessions.set(tokenHash, {
+        currentSessions().set(tokenHash, {
           tokenHash,
           userId: s.userId,
           impersonatorUserId: s.impersonatorUserId,
@@ -158,17 +168,19 @@ function loadSessions(): void {
       saveSessions();
     }
   } catch {
-    // start with clean session store if unreadable
+    throw Error('Unreadable currentSessions(). Check encryption key and restore a verified copy.');
   }
+
 }
 
 function saveSessions(): void {
+  if (pool) { requestState.getStore()!.dirty = true; return; }
   try {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
     }
     const now = Date.now();
-    const active = Array.from(sessions.values()).filter((s) => now - s.createdAt < SESSION_TTL_MS);
+    const active = Array.from(currentSessions().values()).filter((s) => now - s.createdAt < SESSION_TTL_MS);
     const serialized = JSON.stringify(active);
     const { configured, key } = getEncryptionKeyInfo();
     const diskText = configured && key ? JSON.stringify(encryptStringAtRest(serialized, key)) : serialized;
@@ -176,25 +188,23 @@ function saveSessions(): void {
     fs.writeFileSync(tmpPath, diskText, 'utf8');
     fs.renameSync(tmpPath, SESSIONS_PATH);
   } catch (err) {
-    console.error('[Datara Sessions] Failed to persist sessions file:', err);
+    throw err;
   }
 }
-
-loadSessions();
 
 function createSession(userId: string, impersonatorUserId?: string): string {
   const rawToken = crypto.randomBytes(32).toString('hex');
   const tokenHash = hashSessionToken(rawToken);
-  sessions.set(tokenHash, { tokenHash, userId, impersonatorUserId, createdAt: Date.now() });
+  currentSessions().set(tokenHash, { tokenHash, userId, impersonatorUserId, createdAt: Date.now() });
   saveSessions();
   return rawToken;
 }
 
 function revokeUserSessions(userId: string): void {
   let changed = false;
-  for (const [k, s] of sessions.entries()) {
+  for (const [k, s] of currentSessions().entries()) {
     if (s.userId === userId || s.impersonatorUserId === userId) {
-      sessions.delete(k);
+      currentSessions().delete(k);
       changed = true;
     }
   }
@@ -354,7 +364,9 @@ function normalizeLoadedStore(raw: Partial<DataraStore>): DataraStore {
       }))
     : [];
 
+  validateStore(raw);
   return {
+    ...raw,
     users,
     workspaces: Array.isArray(raw.workspaces) ? raw.workspaces : [],
     datasets: Array.isArray(raw.datasets) ? raw.datasets : [],
@@ -380,6 +392,9 @@ function loadStore(): DataraStore {
     fs.mkdirSync(DATA_DIR, { recursive: true });
   }
   if (!fs.existsSync(STORE_PATH)) {
+    if (process.env.DATARA_INIT_EMPTY !== 'true' || fs.existsSync(SESSIONS_PATH) || fs.existsSync(path.join(DATA_DIR,'backups'))) {
+      throw Error('Store missing. Restore the original data directory or initialize a NEW empty directory explicitly.');
+    }
     const initial = createInitialStore();
     saveStore(initial);
     return initial;
@@ -388,18 +403,9 @@ function loadStore(): DataraStore {
   try {
     const rawText = fs.readFileSync(STORE_PATH, 'utf8');
     parsedUnknown = JSON.parse(rawText) as unknown;
-  } catch (err) {
-    console.error('[Datara Store] Failed to parse existing store JSON:', err);
-    try {
-      if (fs.existsSync(STORE_PATH)) {
-        fs.copyFileSync(STORE_PATH, `${STORE_PATH}.corrupt.${Date.now()}.bak`);
-      }
-    } catch {
-      // ignore backup copy error
-    }
-    const fallback = createInitialStore();
-    saveStore(fallback);
-    return fallback;
+  } catch {
+    throw Error('Store unreadable. Original file preserved. Restore a verified copy to a separate directory.');
+
   }
 
   if (isEncryptedEnvelope(parsedUnknown)) {
@@ -418,6 +424,8 @@ function loadStore(): DataraStore {
 }
 
 function saveStore(targetStore: DataraStore): void {
+  if (pool) { requestState.getStore()!.dirty = true; return; }
+  validateStore(targetStore);
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
   }
@@ -429,7 +437,17 @@ function saveStore(targetStore: DataraStore): void {
   fs.renameSync(tmpPath, STORE_PATH);
 }
 
-let store: DataraStore = loadStore();
+let localStore = pool ? undefined : loadStore();
+if (!pool) loadSessions();
+function currentStore(): DataraStore {
+  const value = requestState.getStore()?.store ?? localStore;
+  if (!value) throw Error('Missing database context');
+  return value;
+}
+
+function activeArchive(): Archive {
+  return {store:currentStore(),sessions:[...currentSessions().values()].filter(s=>Date.now()-s.createdAt < SESSION_TTL_MS)};
+}
 
 function isPlatformOwnerUser(user: StoredUser): boolean {
   if (user.isDemoAccount || DEMO_USER_IDS.has(user.id)) return false;
@@ -438,7 +456,7 @@ function isPlatformOwnerUser(user: StoredUser): boolean {
   if (envOwnerEmail) {
     return user.email.toLowerCase() === envOwnerEmail;
   }
-  return Boolean(store.platformOwnerUserId && store.platformOwnerUserId === user.id);
+  return Boolean(currentStore().platformOwnerUserId && currentStore().platformOwnerUserId === user.id);
 }
 
 function logAudit(entry: Omit<AuditLogEntry, 'id' | 'timestamp'>): void {
@@ -447,9 +465,9 @@ function logAudit(entry: Omit<AuditLogEntry, 'id' | 'timestamp'>): void {
     timestamp: new Date().toISOString(),
     ...entry,
   };
-  store.auditLogs.unshift(item);
-  if (store.auditLogs.length > 1000) {
-    store.auditLogs = store.auditLogs.slice(0, 1000);
+  currentStore().auditLogs.unshift(item);
+  if (currentStore().auditLogs.length > 1000) {
+    currentStore().auditLogs = currentStore().auditLogs.slice(0, 1000);
   }
   console.log(JSON.stringify({ type: 'audit', ...item }));
 }
@@ -465,9 +483,9 @@ function recordServerError(req: Request, statusCode: number, rawMessage: string,
     statusCode,
     userId,
   };
-  store.errorLogs.unshift(item);
-  if (store.errorLogs.length > 250) {
-    store.errorLogs = store.errorLogs.slice(0, 250);
+  currentStore().errorLogs.unshift(item);
+  if (currentStore().errorLogs.length > 250) {
+    currentStore().errorLogs = currentStore().errorLogs.slice(0, 250);
   }
   console.error(JSON.stringify({ type: 'server_error', ...item }));
 }
@@ -690,18 +708,18 @@ function resolveSessionAuth(req: Request): { user: StoredUser; session: SessionR
   const auth = req.headers.authorization;
   if (auth && auth.startsWith('Bearer ')) {
     const rawToken = auth.slice(7).trim();
-    const sess = sessions.get(hashSessionToken(rawToken));
+    const sess = currentSessions().get(hashSessionToken(rawToken));
     if (sess && now - sess.createdAt < SESSION_TTL_MS) {
-      const user = store.users.find((u) => u.id === sess.userId);
+      const user = currentStore().users.find((u) => u.id === sess.userId);
       if (user && user.accountStatus !== 'Suspended') return { user, session: sess, usedCookie: false };
     }
   }
   const cookies = parseCookies(req.headers.cookie);
   const cookieToken = cookies[SESSION_COOKIE_NAME];
   if (cookieToken) {
-    const sess = sessions.get(hashSessionToken(cookieToken));
+    const sess = currentSessions().get(hashSessionToken(cookieToken));
     if (sess && now - sess.createdAt < SESSION_TTL_MS) {
-      const user = store.users.find((u) => u.id === sess.userId);
+      const user = currentStore().users.find((u) => u.id === sess.userId);
       if (user && user.accountStatus !== 'Suspended') return { user, session: sess, usedCookie: true };
     }
   }
@@ -753,7 +771,7 @@ function requirePlatformOwner(
 }
 
 function getUserRoleInWorkspace(userId: string, workspaceId: string): WorkspaceRole | null {
-  const ws = store.workspaces.find((w) => w.id === workspaceId);
+  const ws = currentStore().workspaces.find((w) => w.id === workspaceId);
   if (!ws) return null;
   const member = ws.members.find((m) => m.userId === userId);
   return member?.role ?? null;
@@ -791,22 +809,41 @@ function requireWorkspacePermission(
 }
 
 function getWorkspaceAiCount(ws: Workspace | undefined): number {
-  if (!ws) return store.usage.aiRequestsCount;
-  return typeof ws.aiRequestsCount === 'number' ? ws.aiRequestsCount : store.usage.aiRequestsCount;
+  if (!ws) return currentStore().usage.aiRequestsCount;
+  return typeof ws.aiRequestsCount === 'number' ? ws.aiRequestsCount : currentStore().usage.aiRequestsCount;
 }
 
 function incrementWorkspaceAiCount(ws: Workspace | undefined): number {
-  store.usage.aiRequestsCount += 1;
+  currentStore().usage.aiRequestsCount += 1;
   if (ws) {
     ws.aiRequestsCount = getWorkspaceAiCount(ws) + 1;
     return ws.aiRequestsCount;
   }
-  return store.usage.aiRequestsCount;
+  return currentStore().usage.aiRequestsCount;
+}
+
+const syncKeys = [
+  'kpis',
+  'dashboards',
+  'anomalies',
+  'recommendations',
+  'goals',
+  'scenarios',
+  'stories',
+  'reports',
+  'scheduledReports',
+  'notifications',
+] as const;
+function syncVersions(workspaceId:string) {
+  return Object.fromEntries(syncKeys.map(key => {
+    const items = currentStore()[key].filter(item=>item.workspaceId === workspaceId);
+    return [key,crypto.createHash('sha256').update(JSON.stringify(items)).digest('hex')];
+  }));
 }
 
 function buildBundleForUser(user: StoredUser, isRolePreview = false) {
   const isDemo = Boolean(user.isDemoAccount || DEMO_USER_IDS.has(user.id));
-  const workspaces = store.workspaces.filter((w) => {
+  const workspaces = currentStore().workspaces.filter((w) => {
     const isMember = w.members.some((m) => m.userId === user.id);
     if (!isMember) return false;
     // Strictly isolate Demo Workspace from real user accounts
@@ -817,20 +854,20 @@ function buildBundleForUser(user: StoredUser, isRolePreview = false) {
     workspaces.find((w) => w.id === user.activeWorkspaceId) ?? workspaces[0];
   const activeWorkspaceId = activeWorkspace?.id ?? '';
 
-  const datasets = activeWorkspaceId ? store.datasets.filter((d) => d.workspaceId === activeWorkspaceId) : [];
-  const kpis = activeWorkspaceId ? store.kpis.filter((k) => k.workspaceId === activeWorkspaceId) : [];
-  const dashboards = activeWorkspaceId ? store.dashboards.filter((d) => d.workspaceId === activeWorkspaceId) : [];
-  const anomalies = activeWorkspaceId ? store.anomalies.filter((a) => a.workspaceId === activeWorkspaceId) : [];
-  const recommendations = activeWorkspaceId ? store.recommendations.filter((r) => r.workspaceId === activeWorkspaceId) : [];
-  const goals = activeWorkspaceId ? store.goals.filter((g) => g.workspaceId === activeWorkspaceId) : [];
-  const scenarios = activeWorkspaceId ? store.scenarios.filter((s) => s.workspaceId === activeWorkspaceId) : [];
-  const stories = activeWorkspaceId ? store.stories.filter((s) => s.workspaceId === activeWorkspaceId) : [];
-  const reports = activeWorkspaceId ? store.reports.filter((r) => r.workspaceId === activeWorkspaceId) : [];
-  const scheduledReports = activeWorkspaceId ? store.scheduledReports.filter((s) => s.workspaceId === activeWorkspaceId) : [];
-  const notifications = activeWorkspaceId ? store.notifications.filter((n) => n.workspaceId === activeWorkspaceId) : [];
+  const datasets = activeWorkspaceId ? currentStore().datasets.filter((d) => d.workspaceId === activeWorkspaceId) : [];
+  const kpis = activeWorkspaceId ? currentStore().kpis.filter((k) => k.workspaceId === activeWorkspaceId) : [];
+  const dashboards = activeWorkspaceId ? currentStore().dashboards.filter((d) => d.workspaceId === activeWorkspaceId) : [];
+  const anomalies = activeWorkspaceId ? currentStore().anomalies.filter((a) => a.workspaceId === activeWorkspaceId) : [];
+  const recommendations = activeWorkspaceId ? currentStore().recommendations.filter((r) => r.workspaceId === activeWorkspaceId) : [];
+  const goals = activeWorkspaceId ? currentStore().goals.filter((g) => g.workspaceId === activeWorkspaceId) : [];
+  const scenarios = activeWorkspaceId ? currentStore().scenarios.filter((s) => s.workspaceId === activeWorkspaceId) : [];
+  const stories = activeWorkspaceId ? currentStore().stories.filter((s) => s.workspaceId === activeWorkspaceId) : [];
+  const reports = activeWorkspaceId ? currentStore().reports.filter((r) => r.workspaceId === activeWorkspaceId) : [];
+  const scheduledReports = activeWorkspaceId ? currentStore().scheduledReports.filter((s) => s.workspaceId === activeWorkspaceId) : [];
+  const notifications = activeWorkspaceId ? currentStore().notifications.filter((n) => n.workspaceId === activeWorkspaceId) : [];
   const pendingInvitations = isDemo
     ? []
-    : store.workspaces
+    : currentStore().workspaces
         .filter((w) => w.id !== DEMO_WORKSPACE_ID)
         .flatMap((w) =>
           w.invitations.filter((inv) => inv.status === 'Pending' && inv.email.toLowerCase() === user.email.toLowerCase())
@@ -838,12 +875,13 @@ function buildBundleForUser(user: StoredUser, isRolePreview = false) {
 
   const storageBytes = datasets.reduce((acc, d) => acc + (d.fileSizeBytes || 0), 0);
   const envOwnerSet = Boolean((process.env.PLATFORM_OWNER_EMAIL ?? '').trim());
-  const canClaimPlatformOwner = !isDemo && !envOwnerSet && !store.platformOwnerUserId;
+  const canClaimPlatformOwner = Boolean(process.env.PLATFORM_OWNER_SETUP_KEY?.trim()) && !isDemo && !envOwnerSet && !currentStore().platformOwnerUserId;
 
   return {
     user: toPublicUser({ ...user, activeWorkspaceId }),
     workspaces,
     activeWorkspaceId,
+    syncVersions: syncVersions(activeWorkspaceId),
     datasets,
     kpis,
     dashboards,
@@ -869,12 +907,12 @@ function buildBundleForUser(user: StoredUser, isRolePreview = false) {
 }
 
 function summarizePlatformUsers(): PlatformUserSummary[] {
-  return store.users.map((u) => {
-    const ownedOrMemberWs = store.workspaces.filter((w) => w.members.some((m) => m.userId === u.id));
+  return currentStore().users.map((u) => {
+    const ownedOrMemberWs = currentStore().workspaces.filter((w) => w.members.some((m) => m.userId === u.id));
     const wsIds = new Set(ownedOrMemberWs.map((w) => w.id));
-    const userDatasets = store.datasets.filter((d) => wsIds.has(d.workspaceId));
-    const userDashboards = store.dashboards.filter((d) => wsIds.has(d.workspaceId));
-    const userReports = store.reports.filter((r) => wsIds.has(r.workspaceId));
+    const userDatasets = currentStore().datasets.filter((d) => wsIds.has(d.workspaceId));
+    const userDashboards = currentStore().dashboards.filter((d) => wsIds.has(d.workspaceId));
+    const userReports = currentStore().reports.filter((r) => wsIds.has(r.workspaceId));
     const storageBytes = userDatasets.reduce((sum, d) => sum + (d.fileSizeBytes || 0), 0);
     return {
       id: u.id,
@@ -898,11 +936,11 @@ function summarizePlatformUsers(): PlatformUserSummary[] {
 }
 
 function summarizePlatformWorkspaces(): PlatformWorkspaceSummary[] {
-  return store.workspaces.map((w) => {
-    const owner = store.users.find((u) => u.id === w.ownerId);
-    const dsList = store.datasets.filter((d) => d.workspaceId === w.id);
-    const dashList = store.dashboards.filter((d) => d.workspaceId === w.id);
-    const repList = store.reports.filter((r) => r.workspaceId === w.id);
+  return currentStore().workspaces.map((w) => {
+    const owner = currentStore().users.find((u) => u.id === w.ownerId);
+    const dsList = currentStore().datasets.filter((d) => d.workspaceId === w.id);
+    const dashList = currentStore().dashboards.filter((d) => d.workspaceId === w.id);
+    const repList = currentStore().reports.filter((r) => r.workspaceId === w.id);
     return {
       id: w.id,
       name: w.name,
@@ -928,6 +966,41 @@ async function startServer() {
   app.disable('x-powered-by');
   app.use(securityHeadersMiddleware);
   app.use(express.json({ limit: '25mb' }));
+  app.use('/api/datasets', (req,res,next)=>{
+    const d = req.body?.dataset;
+    if (d && (['rows','originalRows','cleanedRows'].some(k=>d[k]?.length > 100000) ||
+      ['columns','originalColumns','cleanedColumns'].some(k=>d[k]?.length > 250) ||
+      !Number.isSafeInteger(d.fileSizeBytes) || d.fileSizeBytes < 0)) {
+      res.status(400).json({error:'Invalid dataset size or dimensions. Split the file and retry.'});
+      return;
+    }
+    next();
+  });
+  if (pool) {
+    await transaction(pool, readState);
+    // Each request receives a consistent snapshot. Never acknowledge a save before commit.
+    app.use('/api', (_req,res,next) => {
+      transaction(pool,readState).then(previous => {
+        const a = structuredClone(previous.archive);
+        const ctx: Context = {store: a.store as DataraStore, sessions:new Map(a.sessions.map(s=>[s.tokenHash,s])), dirty:false};
+        requestState.run(ctx, () => {
+          const send = res.json.bind(res);
+          res.json = (body) => {
+            if (!ctx.dirty || res.statusCode >= 400) return send(body);
+            const updated = JSON.parse(JSON.stringify(activeArchive()));
+            transaction(pool, db=>writeState(db,updated,previous)).then(()=>send(body)).catch(err=>{
+              res.removeHeader('Set-Cookie');
+              const conflict = err instanceof Conflict || err.code === '40001';
+              res.status(conflict ? 409 : 503);
+              send({error:conflict ? 'Data changed. Reload before saving again.' : 'Database write failed.'});
+            });
+            return res;
+          };
+          next();
+        });
+      }).catch(()=>res.status(503).json({error:'Database unavailable.'}));
+    });
+  }
 
   const authRateLimiter = createRateLimiter({
     windowMs: 60 * 1000,
@@ -951,15 +1024,16 @@ async function startServer() {
     const otpEmailAvailable =
       Boolean((process.env.SMTP_WEBHOOK_URL ?? '').trim()) || process.env.ALLOW_TEST_OTP_PREVIEW === 'true';
     const platformOwnerConfigured =
-      Boolean((process.env.PLATFORM_OWNER_EMAIL ?? '').trim()) || Boolean(store.platformOwnerUserId);
+      Boolean((process.env.PLATFORM_OWNER_EMAIL ?? '').trim()) || Boolean(currentStore().platformOwnerUserId);
     const aiConfigured = Boolean(
       (process.env.GEMINI_API_KEY ?? '').trim() && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'
     );
     const persistentDataDirConfigured = Boolean((process.env.DATARA_DATA_DIR ?? '').trim());
-    const ephemeralStorageRisk = Boolean(process.env.K_SERVICE && !persistentDataDirConfigured);
+    const ephemeralStorageRisk = Boolean(!pool && process.env.K_SERVICE && !persistentDataDirConfigured);
     res.json({
       ok: true,
       service: 'datara-api',
+      provider,
       uptimeSeconds: Math.round(process.uptime()),
       encryptionAtRest: configured,
       otpEmailAvailable,
@@ -983,7 +1057,7 @@ async function startServer() {
   // Enter Preloaded Demo Workspace explicitly (strictly isolated Demo Mode)
   app.post('/api/auth/demo', authRateLimiter, (req, res) => {
     const { plan } = (req.body ?? {}) as { plan?: Workspace['plan'] };
-    const demoUser = store.users.find((u) => u.id === 'usr_owner');
+    const demoUser = currentStore().users.find((u) => u.id === 'usr_owner');
     if (!demoUser) {
       res.status(404).json({ error: 'Demo workspace unavailable.' });
       return;
@@ -991,10 +1065,10 @@ async function startServer() {
     demoUser.isDemoAccount = true;
     demoUser.activeWorkspaceId = DEMO_WORKSPACE_ID;
     if (plan && ['Free', 'Pro', 'Business'].includes(plan)) {
-      const ws = store.workspaces.find((w) => w.id === DEMO_WORKSPACE_ID);
+      const ws = currentStore().workspaces.find((w) => w.id === DEMO_WORKSPACE_ID);
       if (ws) {
         ws.plan = plan;
-        saveStore(store);
+        saveStore(currentStore());
       }
     }
     const token = createSession(demoUser.id);
@@ -1032,7 +1106,7 @@ async function startServer() {
       return;
     }
     const cleanEmail = email.trim().toLowerCase();
-    if (store.users.some((u) => (u.email ?? '').trim().toLowerCase() === cleanEmail)) {
+    if (currentStore().users.some((u) => (u.email ?? '').trim().toLowerCase() === cleanEmail)) {
       res.status(409).json({ error: 'An account with this email already exists.' });
       return;
     }
@@ -1089,8 +1163,8 @@ async function startServer() {
       aiRequestsCount: 0,
     };
 
-    store.users.push(newUser);
-    store.workspaces.push(emptyWorkspace);
+    currentStore().users.push(newUser);
+    currentStore().workspaces.push(emptyWorkspace);
     logAudit({
       actorUserId: userId,
       actorEmail: cleanEmail,
@@ -1102,7 +1176,7 @@ async function startServer() {
       workspaceId: wsId,
       ip: req.ip,
     });
-    saveStore(store);
+    saveStore(currentStore());
 
     const token = createSession(userId);
     setSessionCookie(req, res, token);
@@ -1130,7 +1204,7 @@ async function startServer() {
       res.status(429).json({ error: 'Account temporarily locked due to repeated failed sign-in attempts. Please wait 5 minutes.' });
       return;
     }
-    const user = store.users.find((u) => (u.email ?? '').trim().toLowerCase() === cleanEmail);
+    const user = currentStore().users.find((u) => (u.email ?? '').trim().toLowerCase() === cleanEmail);
     if (!user || !verifyPassword(password, user.passwordSalt, user.passwordHash)) {
       const nextCount = (failState?.count ?? 0) + 1;
       loginFailures.set(cleanEmail, {
@@ -1155,7 +1229,7 @@ async function startServer() {
     if (timezone) {
       user.timezone = normalizeTimezone(timezone, user.timezone ?? 'Asia/Kolkata');
     }
-    saveStore(store);
+    saveStore(currentStore());
 
     const token = createSession(user.id);
     setSessionCookie(req, res, token);
@@ -1180,7 +1254,7 @@ async function startServer() {
       return;
     }
 
-    const user = store.users.find((u) => (u.email ?? '').trim().toLowerCase() === cleanEmail);
+    const user = currentStore().users.find((u) => (u.email ?? '').trim().toLowerCase() === cleanEmail);
     if (!user || user.accountStatus === 'Suspended') {
       // Avoid enumerating users when sending real OTP emails
       res.json({ message: 'If an active account exists for this email, a verification code has been issued.' });
@@ -1240,7 +1314,7 @@ async function startServer() {
       return;
     }
     otpStore.delete(cleanEmail);
-    const user = store.users.find((u) => (u.email ?? '').trim().toLowerCase() === cleanEmail);
+    const user = currentStore().users.find((u) => (u.email ?? '').trim().toLowerCase() === cleanEmail);
     if (!user) {
       res.status(404).json({ error: 'Account not found.' });
       return;
@@ -1254,7 +1328,7 @@ async function startServer() {
     if (timezone) {
       user.timezone = normalizeTimezone(timezone, user.timezone ?? 'Asia/Kolkata');
     }
-    saveStore(store);
+    saveStore(currentStore());
 
     const token = createSession(user.id);
     setSessionCookie(req, res, token);
@@ -1266,13 +1340,13 @@ async function startServer() {
     const auth = requireAuth(req, res);
     if (!auth) return;
     const { userId } = req.body as { userId?: string };
-    const targetUser = store.users.find((u) => u.id === userId);
+    const targetUser = currentStore().users.find((u) => u.id === userId);
     if (!targetUser || targetUser.accountStatus === 'Suspended') {
       res.status(404).json({ error: 'User account not found or inactive.' });
       return;
     }
     const actorOwnerId = auth.session.impersonatorUserId ?? auth.session.userId;
-    const ownsSharedWorkspace = store.workspaces.some(
+    const ownsSharedWorkspace = currentStore().workspaces.some(
       (ws) =>
         ws.members.some((m) => m.userId === actorOwnerId && m.role === 'OWNER') &&
         ws.members.some((m) => m.userId === targetUser.id)
@@ -1283,7 +1357,7 @@ async function startServer() {
       });
       return;
     }
-    sessions.delete(auth.session.tokenHash);
+    currentSessions().delete(auth.session.tokenHash);
     const nextImpersonator = targetUser.id === actorOwnerId ? undefined : actorOwnerId;
     const token = createSession(targetUser.id, nextImpersonator);
     setSessionCookie(req, res, token);
@@ -1297,11 +1371,11 @@ async function startServer() {
         res.status(403).json({ error: 'Cross-site mutation blocked.' });
         return;
       }
-      sessions.delete(auth.session.tokenHash);
+      currentSessions().delete(auth.session.tokenHash);
       const cookies = parseCookies(req.headers.cookie);
       const cookieToken = cookies[SESSION_COOKIE_NAME];
       if (cookieToken && isSameOriginMutationAllowed(req)) {
-        sessions.delete(hashSessionToken(cookieToken));
+        currentSessions().delete(hashSessionToken(cookieToken));
       }
       saveSessions();
     }
@@ -1318,11 +1392,15 @@ async function startServer() {
       return;
     }
     const envOwner = (process.env.PLATFORM_OWNER_EMAIL ?? '').trim();
-    if (envOwner || store.platformOwnerUserId) {
+    if (envOwner || currentStore().platformOwnerUserId) {
       res.status(403).json({ error: 'Platform Owner is already configured for this deployment.' });
       return;
     }
     const setupKey = (process.env.PLATFORM_OWNER_SETUP_KEY ?? '').trim();
+    if (!setupKey) {
+      res.status(403).json({error:'Configure PLATFORM_OWNER_EMAIL or PLATFORM_OWNER_SETUP_KEY before claiming ownership.'});
+      return;
+    }
     if (setupKey) {
       const provided = String((req.body as { setupKey?: string })?.setupKey ?? '');
       if (provided !== setupKey) {
@@ -1330,7 +1408,7 @@ async function startServer() {
         return;
       }
     }
-    store.platformOwnerUserId = auth.user.id;
+    currentStore().platformOwnerUserId = auth.user.id;
     logAudit({
       actorUserId: auth.user.id,
       actorEmail: auth.user.email,
@@ -1341,7 +1419,7 @@ async function startServer() {
       targetSummary: auth.user.email,
       ip: req.ip,
     });
-    saveStore(store);
+    saveStore(currentStore());
     res.json({ bundle: buildBundleForUser(auth.user, Boolean(auth.session.impersonatorUserId)) });
   });
 
@@ -1352,7 +1430,8 @@ async function startServer() {
     const { configured } = getEncryptionKeyInfo();
     let totalStoreBytes = 0;
     try {
-      if (fs.existsSync(STORE_PATH)) {
+      if (pool) totalStoreBytes = Buffer.byteLength(JSON.stringify(currentStore()));
+      else if (fs.existsSync(STORE_PATH)) {
         totalStoreBytes = fs.statSync(STORE_PATH).size;
       }
     } catch {
@@ -1363,24 +1442,24 @@ async function startServer() {
       users: summarizePlatformUsers(),
       workspaces: summarizePlatformWorkspaces(),
       systemHealth: {
-        status: store.errorLogs.filter((e) => e.level === 'error').length > 10 ? 'degraded' : 'healthy',
+        status: currentStore().errorLogs.filter((e) => e.level === 'error').length > 10 ? 'degraded' : 'healthy',
         uptimeSeconds: Math.round(process.uptime()),
         memoryRssMb: Number((mem.rss / (1024 * 1024)).toFixed(1)),
         heapUsedMb: Number((mem.heapUsed / (1024 * 1024)).toFixed(1)),
         totalStoreBytes,
-        totalUsers: store.users.length,
-        totalWorkspaces: store.workspaces.length,
-        totalDatasets: store.datasets.length,
-        totalReports: store.reports.length,
+        totalUsers: currentStore().users.length,
+        totalWorkspaces: currentStore().workspaces.length,
+        totalDatasets: currentStore().datasets.length,
+        totalReports: currentStore().reports.length,
         encryptionAtRest: configured,
         encryptionKeySource: configured ? 'env' : 'unconfigured',
         rateLimiterActive: true,
-        recentErrorCount: store.errorLogs.length,
+        recentErrorCount: currentStore().errorLogs.length,
         rpoTarget: '15 minutes (scheduled snapshots + mutation checkpoints)',
         rtoTarget: '< 2 minutes (verified atomic restore)',
       },
-      auditLogs: store.auditLogs.slice(0, 100),
-      errorLogs: store.errorLogs.slice(0, 100),
+      auditLogs: currentStore().auditLogs.slice(0, 100),
+      errorLogs: currentStore().errorLogs.slice(0, 100),
       backups: listBackups(DATA_DIR),
     };
     res.json(overview);
@@ -1395,14 +1474,14 @@ async function startServer() {
       return;
     }
     const userWorkspaces = summarizePlatformWorkspaces().filter((w) => {
-      const full = store.workspaces.find((ws) => ws.id === w.id);
+      const full = currentStore().workspaces.find((ws) => ws.id === w.id);
       return Boolean(full?.members.some((m) => m.userId === summary.id));
     });
     const wsIds = new Set(userWorkspaces.map((w) => w.id));
     const detail: PlatformUserDetailResponse = {
       user: summary,
       workspaces: userWorkspaces,
-      datasets: store.datasets
+      datasets: currentStore().datasets
         .filter((d) => wsIds.has(d.workspaceId))
         .map((d) => ({
           id: d.id,
@@ -1414,7 +1493,7 @@ async function startServer() {
           fileSizeBytes: d.fileSizeBytes,
           uploadedAt: d.uploadedAt,
         })),
-      dashboards: store.dashboards
+      dashboards: currentStore().dashboards
         .filter((d) => wsIds.has(d.workspaceId))
         .map((d) => ({
           id: d.id,
@@ -1425,7 +1504,7 @@ async function startServer() {
           isPublicReadOnly: d.isPublicReadOnly,
           updatedAt: d.updatedAt,
         })),
-      reports: store.reports
+      reports: currentStore().reports
         .filter((r) => wsIds.has(r.workspaceId))
         .map((r) => ({
           id: r.id,
@@ -1446,27 +1525,27 @@ async function startServer() {
       targetSummary: summary.email,
       ip: req.ip,
     });
-    saveStore(store);
+    saveStore(currentStore());
     res.json(detail);
   });
 
   app.get('/api/admin/dashboards/:dashboardId', (req, res) => {
     const owner = requirePlatformOwner(req, res);
     if (!owner) return;
-    const dash = store.dashboards.find((d) => d.id === req.params.dashboardId);
+    const dash = currentStore().dashboards.find((d) => d.id === req.params.dashboardId);
     if (!dash) {
       res.status(404).json({ error: 'Dashboard not found.' });
       return;
     }
-    const dataset = store.datasets.find((d) => d.id === dash.datasetId && d.workspaceId === dash.workspaceId) ?? null;
-    const kpis = store.kpis.filter((k) => k.workspaceId === dash.workspaceId);
-    const anomalies = store.anomalies.filter((a) => a.workspaceId === dash.workspaceId && a.datasetId === dash.datasetId);
-    const recommendations = store.recommendations.filter(
+    const dataset = currentStore().datasets.find((d) => d.id === dash.datasetId && d.workspaceId === dash.workspaceId) ?? null;
+    const kpis = currentStore().kpis.filter((k) => k.workspaceId === dash.workspaceId);
+    const anomalies = currentStore().anomalies.filter((a) => a.workspaceId === dash.workspaceId && a.datasetId === dash.datasetId);
+    const recommendations = currentStore().recommendations.filter(
       (r) => r.workspaceId === dash.workspaceId && r.datasetId === dash.datasetId
     );
-    const goals = store.goals.filter((g) => g.workspaceId === dash.workspaceId && g.datasetId === dash.datasetId);
-    const ws = store.workspaces.find((w) => w.id === dash.workspaceId);
-    const wsOwner = ws ? store.users.find((u) => u.id === ws.ownerId) : undefined;
+    const goals = currentStore().goals.filter((g) => g.workspaceId === dash.workspaceId && g.datasetId === dash.datasetId);
+    const ws = currentStore().workspaces.find((w) => w.id === dash.workspaceId);
+    const wsOwner = ws ? currentStore().users.find((u) => u.id === ws.ownerId) : undefined;
 
     logAudit({
       actorUserId: owner.user.id,
@@ -1479,7 +1558,7 @@ async function startServer() {
       workspaceId: dash.workspaceId,
       ip: req.ip,
     });
-    saveStore(store);
+    saveStore(currentStore());
     res.json({
       dashboard: dash,
       dataset,
@@ -1495,7 +1574,7 @@ async function startServer() {
   app.patch('/api/admin/users/:userId/status', (req, res) => {
     const owner = requirePlatformOwner(req, res);
     if (!owner) return;
-    const target = store.users.find((u) => u.id === req.params.userId);
+    const target = currentStore().users.find((u) => u.id === req.params.userId);
     if (!target) {
       res.status(404).json({ error: 'User not found.' });
       return;
@@ -1523,14 +1602,28 @@ async function startServer() {
       targetSummary: target.email,
       ip: req.ip,
     });
-    saveStore(store);
+    saveStore(currentStore());
     res.json({ ok: true, status });
+  });
+
+  app.post('/api/admin/export', authRateLimiter, (req,res) => {
+    const owner = requirePlatformOwner(req,res);
+    if (!owner) return;
+    if (owner.session.impersonatorUserId || !verifyPassword(String(req.body?.password || ''), owner.user.passwordSalt, owner.user.passwordHash)) {
+      res.status(403).json({error:'Owner password required.'});
+      return;
+    }
+    if (!getEncryptionKeyInfo().key) {
+      res.status(409).json({error:'Full export requires DATA_ENCRYPTION_KEY. Preserve existing data before changing deployment settings.'});
+      return;
+    }
+    res.set('Cache-Control','no-store').json(seal(activeArchive()));
   });
 
   app.post('/api/admin/backups', (req, res) => {
     const owner = requirePlatformOwner(req, res);
     if (!owner) return;
-    const record = createBackupSnapshot(DATA_DIR, store as unknown as Record<string, unknown>, 'admin-manual');
+    const record = createBackupSnapshot(DATA_DIR, currentStore() as unknown as Record<string, unknown>, 'admin-manual');
     logAudit({
       actorUserId: owner.user.id,
       actorEmail: owner.user.email,
@@ -1541,7 +1634,7 @@ async function startServer() {
       targetSummary: `${record.filename} (${record.recordCounts.datasets} datasets)`,
       ip: req.ip,
     });
-    saveStore(store);
+    saveStore(currentStore());
     res.status(201).json({ backup: record });
   });
 
@@ -1560,7 +1653,7 @@ async function startServer() {
         targetSummary: `${check.record.filename} — SHA-256 verified`,
         ip: req.ip,
       });
-      saveStore(store);
+      saveStore(currentStore());
       res.json({
         valid: true,
         checksumVerified: check.checksumVerified,
@@ -1577,8 +1670,10 @@ async function startServer() {
     if (!owner) return;
     try {
       const verified = verifyAndReadBackup(DATA_DIR, req.params.backupId);
-      createBackupSnapshot(DATA_DIR, store as unknown as Record<string, unknown>, 'pre-restore-safety');
-      store = normalizeLoadedStore(verified.data as Partial<DataraStore>);
+      createBackupSnapshot(DATA_DIR, currentStore() as unknown as Record<string, unknown>, 'pre-restore-safety');
+      const restored = normalizeLoadedStore(verified.data as Partial<DataraStore>);
+      if (pool) requestState.getStore()!.store = restored;
+      else localStore = restored;
       logAudit({
         actorUserId: owner.user.id,
         actorEmail: owner.user.email,
@@ -1589,7 +1684,7 @@ async function startServer() {
         targetSummary: verified.record.filename,
         ip: req.ip,
       });
-      saveStore(store);
+      saveStore(currentStore());
       res.json({ ok: true, restored: verified.record });
     } catch (err) {
       recordServerError(req, 400, err instanceof Error ? err.message : 'Backup restore failed.', owner.user.id);
@@ -1614,7 +1709,7 @@ async function startServer() {
         res.status(403).json({ error: 'Demo workspace cannot be attached to a real account.' });
         return;
       }
-      const member = store.workspaces.find((w) => w.id === activeWorkspaceId)?.members.find((m) => m.userId === user.id);
+      const member = currentStore().workspaces.find((w) => w.id === activeWorkspaceId)?.members.find((m) => m.userId === user.id);
       if (!member) {
         res.status(403).json({ error: 'Not a member of requested workspace.' });
         return;
@@ -1637,7 +1732,7 @@ async function startServer() {
             : user.notificationPreferences.reportUpdates,
       };
     }
-    saveStore(store);
+    saveStore(currentStore());
     res.json({ bundle: buildBundleForUser(user, Boolean(session.impersonatorUserId)) });
   });
 
@@ -1676,16 +1771,16 @@ async function startServer() {
         { id: makeId('act'), workspaceId: wsId, actorName: user.name, action: 'Created workspace', target: name.trim(), timestamp: now },
       ],
     };
-    store.workspaces.push(ws);
+    currentStore().workspaces.push(ws);
     user.activeWorkspaceId = wsId;
-    saveStore(store);
+    saveStore(currentStore());
     res.status(201).json({ bundle: buildBundleForUser(user, Boolean(session.impersonatorUserId)) });
   });
 
   app.patch('/api/workspaces/:id', (req, res) => {
     const perm = requireWorkspacePermission(req, res, req.params.id, ['OWNER', 'ADMIN']);
     if (!perm) return;
-    const ws = store.workspaces.find((w) => w.id === req.params.id)!;
+    const ws = currentStore().workspaces.find((w) => w.id === req.params.id)!;
     const { name, description, plan } = req.body as { name?: string; description?: string; plan?: Workspace['plan'] };
     if (name?.trim()) ws.name = name.trim();
     if (description !== undefined) ws.description = description.trim();
@@ -1698,14 +1793,14 @@ async function startServer() {
       target: ws.name,
       timestamp: new Date().toISOString(),
     });
-    saveStore(store);
+    saveStore(currentStore());
     res.json({ bundle: buildBundleForUser(perm.user, Boolean(perm.session.impersonatorUserId)) });
   });
 
   app.post('/api/workspaces/:id/invite', (req, res) => {
     const perm = requireWorkspacePermission(req, res, req.params.id, ['OWNER', 'ADMIN']);
     if (!perm) return;
-    const ws = store.workspaces.find((w) => w.id === req.params.id)!;
+    const ws = currentStore().workspaces.find((w) => w.id === req.params.id)!;
     const limits = PLAN_LIMITS[ws.plan] ?? PLAN_LIMITS.Pro;
     const pendingCount = ws.invitations.filter((i) => i.status === 'Pending').length;
     if (ws.members.length + pendingCount >= limits.members) {
@@ -1743,7 +1838,7 @@ async function startServer() {
       target: ws.name,
       timestamp: new Date().toISOString(),
     });
-    saveStore(store);
+    saveStore(currentStore());
     res.status(201).json({ bundle: buildBundleForUser(perm.user, Boolean(perm.session.impersonatorUserId)) });
   });
 
@@ -1761,7 +1856,7 @@ async function startServer() {
       res.status(400).json({ error: 'Invitation token is required.' });
       return;
     }
-    const ws = store.workspaces.find(
+    const ws = currentStore().workspaces.find(
       (w) => w.id !== DEMO_WORKSPACE_ID && w.invitations.some((inv) => inv.token === cleanToken && inv.status === 'Pending')
     );
     if (!ws) {
@@ -1801,14 +1896,14 @@ async function startServer() {
       target: ws.name,
       timestamp: new Date().toISOString(),
     });
-    saveStore(store);
+    saveStore(currentStore());
     res.json({ bundle: buildBundleForUser(auth.user, Boolean(auth.session.impersonatorUserId)) });
   });
 
   app.patch('/api/workspaces/:id/members/:memberId', (req, res) => {
     const perm = requireWorkspacePermission(req, res, req.params.id, ['OWNER', 'ADMIN']);
     if (!perm) return;
-    const ws = store.workspaces.find((w) => w.id === req.params.id)!;
+    const ws = currentStore().workspaces.find((w) => w.id === req.params.id)!;
     const member = ws.members.find((m) => m.id === req.params.memberId);
     if (!member) {
       res.status(404).json({ error: 'Member not found.' });
@@ -1824,14 +1919,14 @@ async function startServer() {
       return;
     }
     member.role = role;
-    saveStore(store);
+    saveStore(currentStore());
     res.json({ bundle: buildBundleForUser(perm.user, Boolean(perm.session.impersonatorUserId)) });
   });
 
   app.delete('/api/workspaces/:id/members/:memberId', (req, res) => {
     const perm = requireWorkspacePermission(req, res, req.params.id, ['OWNER', 'ADMIN']);
     if (!perm) return;
-    const ws = store.workspaces.find((w) => w.id === req.params.id)!;
+    const ws = currentStore().workspaces.find((w) => w.id === req.params.id)!;
     const member = ws.members.find((m) => m.id === req.params.memberId);
     if (!member) {
       res.status(404).json({ error: 'Member not found.' });
@@ -1842,13 +1937,13 @@ async function startServer() {
       return;
     }
     ws.members = ws.members.filter((m) => m.id !== req.params.memberId);
-    saveStore(store);
+    saveStore(currentStore());
     res.json({ bundle: buildBundleForUser(perm.user, Boolean(perm.session.impersonatorUserId)) });
   });
 
   // Datasets CRUD
   app.get('/api/datasets/:id', (req, res) => {
-    const existing = store.datasets.find((d) => d.id === req.params.id);
+    const existing = currentStore().datasets.find((d) => d.id === req.params.id);
     if (!existing) {
       const auth = requireAuth(req, res);
       if (!auth) return;
@@ -1868,8 +1963,12 @@ async function startServer() {
     }
     const perm = requireWorkspacePermission(req, res, rawDataset.workspaceId, ['OWNER', 'ADMIN', 'EDITOR']);
     if (!perm) return;
+    if (rawDataset.id && typeof rawDataset.id !== 'string') {
+      res.status(400).json({error:'Invalid dataset identifier.'});
+      return;
+    }
     if (rawDataset.id) {
-      const existingById = store.datasets.find((d) => d.id === rawDataset.id);
+      const existingById = currentStore().datasets.find((d) => d.id === rawDataset.id);
       if (existingById) {
         if (existingById.workspaceId !== rawDataset.workspaceId) {
           res.status(403).json({ error: 'Dataset identifier is not permitted for this workspace.' });
@@ -1886,9 +1985,9 @@ async function startServer() {
       ownerId: perm.user.id,
       ownerName: perm.user.name,
     };
-    const ws = store.workspaces.find((w) => w.id === dataset.workspaceId);
+    const ws = currentStore().workspaces.find((w) => w.id === dataset.workspaceId);
     const limits = PLAN_LIMITS[ws?.plan ?? 'Pro'] ?? PLAN_LIMITS.Pro;
-    const wsDatasets = store.datasets.filter((d) => d.workspaceId === dataset.workspaceId);
+    const wsDatasets = currentStore().datasets.filter((d) => d.workspaceId === dataset.workspaceId);
     if (wsDatasets.length >= limits.datasets) {
       res.status(403).json({
         error: `${ws?.plan ?? 'Pro'} plan dataset quota (${limits.datasets}) reached. Upgrade plan or remove an unused dataset.`,
@@ -1903,13 +2002,13 @@ async function startServer() {
       return;
     }
 
-    store.datasets.unshift(dataset);
+    currentStore().datasets.unshift(dataset);
 
     // Ensure newly uploaded datasets get starter KPIs immediately for KPI Engine & KPI Goals
     const numCols = dataset.columns.filter((c) => c.type === 'number');
     const dimCol = dataset.columns.find((c) => c.type === 'string')?.name;
     const nowIso = new Date().toISOString();
-    const existingDsKpis = store.kpis.filter((k) => k.datasetId === dataset.id);
+    const existingDsKpis = currentStore().kpis.filter((k) => k.datasetId === dataset.id);
     if (existingDsKpis.length === 0) {
       const kpiCols = numCols.length > 0 ? numCols.slice(0, 2) : dataset.columns.slice(0, 1);
       const generatedKpis: KPIDefinition[] = kpiCols.map((col) => {
@@ -1932,17 +2031,17 @@ async function startServer() {
           updatedAt: nowIso,
         };
       });
-      store.kpis.unshift(...generatedKpis);
+      currentStore().kpis.unshift(...generatedKpis);
     }
 
     // Run deterministic profiling, anomaly scan, and recommendations automatically
     const profile = profileDataset(dataset);
     const quality = evaluateDataQuality(dataset, profile);
     const anomalies = detectAnomalies(dataset, profile);
-    store.anomalies.unshift(...anomalies);
+    currentStore().anomalies.unshift(...anomalies);
 
-    const recs = generateDeterministicRecommendations(dataset, quality, store.kpis, anomalies, store.goals);
-    store.recommendations.unshift(...recs);
+    const recs = generateDeterministicRecommendations(dataset, quality, currentStore().kpis, anomalies, currentStore().goals);
+    currentStore().recommendations.unshift(...recs);
 
     ws?.activity.unshift({
       id: makeId('act'),
@@ -1952,12 +2051,12 @@ async function startServer() {
       target: dataset.name,
       timestamp: new Date().toISOString(),
     });
-    saveStore(store);
+    saveStore(currentStore());
     res.status(201).json({ bundle: buildBundleForUser(perm.user, Boolean(perm.session.impersonatorUserId)) });
   });
 
   app.put('/api/datasets/:id', (req, res) => {
-    const existing = store.datasets.find((d) => d.id === req.params.id);
+    const existing = currentStore().datasets.find((d) => d.id === req.params.id);
     if (!existing) {
       const auth = requireAuth(req, res);
       if (!auth) return;
@@ -1978,38 +2077,45 @@ async function startServer() {
       ownerId: existing.ownerId,
       ownerName: existing.ownerName,
     };
-    store.datasets = store.datasets.map((d) => (d.id === req.params.id ? sanitizedDataset : d));
+    const ws = currentStore().workspaces.find(w=>w.id===existing.workspaceId);
+    const used = currentStore().datasets.filter(d=>d.workspaceId===existing.workspaceId && d.id!==existing.id)
+      .reduce((sum,d)=>sum+(d.fileSizeBytes || 0),0);
+    if (used + sanitizedDataset.fileSizeBytes > PLAN_LIMITS[ws?.plan ?? 'Pro'].storageMb * 1024 * 1024) {
+      res.status(403).json({error:'Workspace storage quota exceeded.'});
+      return;
+    }
+    currentStore().datasets = currentStore().datasets.map((d) => (d.id === req.params.id ? sanitizedDataset : d));
 
     // Recalculate anomalies, goals, and recommendations for this dataset
     const profile = profileDataset(sanitizedDataset);
     const quality = evaluateDataQuality(sanitizedDataset, profile);
     const newAnomalies = detectAnomalies(sanitizedDataset, profile);
-    store.anomalies = [
-      ...store.anomalies.filter((a) => a.datasetId !== sanitizedDataset.id),
+    currentStore().anomalies = [
+      ...currentStore().anomalies.filter((a) => a.datasetId !== sanitizedDataset.id),
       ...newAnomalies,
     ];
-    store.goals = store.goals.map((g) => {
+    currentStore().goals = currentStore().goals.map((g) => {
       if (g.datasetId !== sanitizedDataset.id) return g;
-      const kpi = store.kpis.find((k) => k.id === g.kpiId);
+      const kpi = currentStore().kpis.find((k) => k.id === g.kpiId);
       return kpi ? evaluateGoalProgress(sanitizedDataset, kpi, g) : g;
     });
     const newRecs = generateDeterministicRecommendations(
       sanitizedDataset,
       quality,
-      store.kpis,
+      currentStore().kpis,
       newAnomalies,
-      store.goals
+      currentStore().goals
     );
-    store.recommendations = [
-      ...store.recommendations.filter((r) => r.datasetId !== sanitizedDataset.id),
+    currentStore().recommendations = [
+      ...currentStore().recommendations.filter((r) => r.datasetId !== sanitizedDataset.id),
       ...newRecs,
     ];
-    saveStore(store);
+    saveStore(currentStore());
     res.json({ bundle: buildBundleForUser(perm.user, Boolean(perm.session.impersonatorUserId)) });
   });
 
   app.delete('/api/datasets/:id', (req, res) => {
-    const existing = store.datasets.find((d) => d.id === req.params.id);
+    const existing = currentStore().datasets.find((d) => d.id === req.params.id);
     if (!existing) {
       const auth = requireAuth(req, res);
       if (!auth) return;
@@ -2019,19 +2125,22 @@ async function startServer() {
     const perm = requireWorkspacePermission(req, res, existing.workspaceId, ['OWNER', 'ADMIN', 'EDITOR']);
     if (!perm) return;
     const id = req.params.id;
-    store.datasets = store.datasets.filter((d) => d.id !== id);
-    store.kpis = store.kpis.filter((k) => k.datasetId !== id);
-    store.dashboards = store.dashboards.filter((d) => d.datasetId !== id);
-    store.anomalies = store.anomalies.filter((a) => a.datasetId !== id);
-    store.recommendations = store.recommendations.filter((r) => r.datasetId !== id);
-    store.goals = store.goals.filter((g) => g.datasetId !== id);
-    store.scenarios = store.scenarios.filter((s) => s.datasetId !== id);
-    saveStore(store);
+    currentStore().datasets = currentStore().datasets.filter((d) => d.id !== id);
+    currentStore().kpis = currentStore().kpis.filter((k) => k.datasetId !== id);
+    currentStore().dashboards = currentStore().dashboards.filter((d) => d.datasetId !== id);
+    currentStore().anomalies = currentStore().anomalies.filter((a) => a.datasetId !== id);
+    currentStore().recommendations = currentStore().recommendations.filter((r) => r.datasetId !== id);
+    currentStore().goals = currentStore().goals.filter((g) => g.datasetId !== id);
+    currentStore().scenarios = currentStore().scenarios.filter((s) => s.datasetId !== id);
+    currentStore().stories = currentStore().stories.filter(s => s.datasetId !== id);
+    currentStore().reports = currentStore().reports.filter(r => r.datasetId !== id);
+    currentStore().scheduledReports = currentStore().scheduledReports.filter(r => r.datasetId !== id);
+    saveStore(currentStore());
     res.json({ bundle: buildBundleForUser(perm.user, Boolean(perm.session.impersonatorUserId)) });
   });
 
   app.get('/api/dashboards/:id', (req, res) => {
-    const existing = store.dashboards.find((d) => d.id === req.params.id);
+    const existing = currentStore().dashboards.find((d) => d.id === req.params.id);
     if (!existing) {
       const auth = requireAuth(req, res);
       if (!auth) return;
@@ -2050,18 +2159,7 @@ async function startServer() {
     if (!perm) return;
     const body = (req.body ?? {}) as Partial<DataraStore>;
 
-    const syncKeys = [
-      'kpis',
-      'dashboards',
-      'anomalies',
-      'recommendations',
-      'goals',
-      'scenarios',
-      'stories',
-      'reports',
-      'scheduledReports',
-      'notifications',
-    ] as const;
+
     for (const key of syncKeys) {
       const val = body[key];
       if (val !== undefined && !Array.isArray(val)) {
@@ -2071,7 +2169,7 @@ async function startServer() {
     }
 
     const allowedDatasetIds = new Set(
-      store.datasets.filter((d) => d.workspaceId === workspaceId).map((d) => d.id)
+      currentStore().datasets.filter((d) => d.workspaceId === workspaceId).map((d) => d.id)
     );
 
     const hasForeignDatasetRef = (items?: Array<{ datasetId?: string }>): boolean => {
@@ -2105,16 +2203,16 @@ async function startServer() {
     };
 
     if (
-      hasForeignEntityId(store.kpis, body.kpis) ||
-      hasForeignEntityId(store.dashboards, body.dashboards) ||
-      hasForeignEntityId(store.anomalies, body.anomalies) ||
-      hasForeignEntityId(store.recommendations, body.recommendations) ||
-      hasForeignEntityId(store.goals, body.goals) ||
-      hasForeignEntityId(store.scenarios, body.scenarios) ||
-      hasForeignEntityId(store.stories, body.stories) ||
-      hasForeignEntityId(store.reports, body.reports) ||
-      hasForeignEntityId(store.scheduledReports, body.scheduledReports) ||
-      hasForeignEntityId(store.notifications, body.notifications)
+      hasForeignEntityId(currentStore().kpis, body.kpis) ||
+      hasForeignEntityId(currentStore().dashboards, body.dashboards) ||
+      hasForeignEntityId(currentStore().anomalies, body.anomalies) ||
+      hasForeignEntityId(currentStore().recommendations, body.recommendations) ||
+      hasForeignEntityId(currentStore().goals, body.goals) ||
+      hasForeignEntityId(currentStore().scenarios, body.scenarios) ||
+      hasForeignEntityId(currentStore().stories, body.stories) ||
+      hasForeignEntityId(currentStore().reports, body.reports) ||
+      hasForeignEntityId(currentStore().scheduledReports, body.scheduledReports) ||
+      hasForeignEntityId(currentStore().notifications, body.notifications)
     ) {
       recordServerError(req, 403, 'Rejected cross-workspace entity identifier collision in /sync.', perm.user.id);
       res.status(403).json({ error: 'Cross-workspace entity identifier rejected.' });
@@ -2122,7 +2220,7 @@ async function startServer() {
     }
 
     if (Array.isArray(body.goals)) {
-      const foreignKpiIds = new Set(store.kpis.filter((k) => k.workspaceId !== workspaceId).map((k) => k.id));
+      const foreignKpiIds = new Set(currentStore().kpis.filter((k) => k.workspaceId !== workspaceId).map((k) => k.id));
       if (body.goals.some((g) => Boolean(g?.kpiId) && foreignKpiIds.has(g.kpiId))) {
         recordServerError(req, 403, 'Rejected cross-workspace KPI reference in /sync.', perm.user.id);
         res.status(403).json({ error: 'Cross-workspace KPI reference rejected.' });
@@ -2131,7 +2229,7 @@ async function startServer() {
     }
 
     if (Array.isArray(body.stories)) {
-      const foreignDashIds = new Set(store.dashboards.filter((d) => d.workspaceId !== workspaceId).map((d) => d.id));
+      const foreignDashIds = new Set(currentStore().dashboards.filter((d) => d.workspaceId !== workspaceId).map((d) => d.id));
       if (body.stories.some((s) => Boolean(s?.dashboardId) && foreignDashIds.has(s.dashboardId))) {
         recordServerError(req, 403, 'Rejected cross-workspace dashboard reference in /sync.', perm.user.id);
         res.status(403).json({ error: 'Cross-workspace dashboard reference rejected.' });
@@ -2140,9 +2238,9 @@ async function startServer() {
     }
 
     if (body.dashboards) {
-      const ws = store.workspaces.find((w) => w.id === workspaceId);
+      const ws = currentStore().workspaces.find((w) => w.id === workspaceId);
       const limits = PLAN_LIMITS[ws?.plan ?? 'Pro'] ?? PLAN_LIMITS.Pro;
-      const prevDashCount = store.dashboards.filter((d) => d.workspaceId === workspaceId).length;
+      const prevDashCount = currentStore().dashboards.filter((d) => d.workspaceId === workspaceId).length;
       if (body.dashboards.length > prevDashCount && body.dashboards.length > limits.dashboards) {
         res.status(403).json({
           error: `${ws?.plan ?? 'Pro'} plan dashboard quota (${limits.dashboards}) reached.`,
@@ -2150,7 +2248,7 @@ async function startServer() {
         return;
       }
       const foreignShareTokens = new Set(
-        store.dashboards
+        currentStore().dashboards
           .filter((d) => d.workspaceId !== workspaceId && d.shareToken)
           .map((d) => d.shareToken!)
       );
@@ -2160,7 +2258,7 @@ async function startServer() {
         return;
       }
       const existingDashMap = new Map(
-        store.dashboards.filter((d) => d.workspaceId === workspaceId).map((d) => [d.id, d])
+        currentStore().dashboards.filter((d) => d.workspaceId === workspaceId).map((d) => [d.id, d])
       );
       body.dashboards = body.dashboards.map((d) => {
         const existingDash = existingDashMap.get(d.id);
@@ -2179,34 +2277,47 @@ async function startServer() {
       });
     }
 
+    const versions = syncVersions(workspaceId);
+    for (const key of syncKeys) {
+      const list = body[key];
+      if (!list) continue;
+      if (list.some(item => typeof item?.id !== 'string' || !item.id) || new Set(list.map(item=>item.id)).size !== list.length) {
+        res.status(400).json({error:'Missing or duplicate record ID.'});
+        return;
+      }
+      if (req.body.syncVersions?.[key] !== versions[key]) {
+        res.status(409).json({error:'This collection changed. Reload the workspace before saving again.'});
+        return;
+      }
+    }
     const replaceForWs = <T extends { workspaceId: string }>(arr: T[], incoming?: T[]): T[] => {
       if (!incoming) return arr;
       return [...arr.filter((item) => item.workspaceId !== workspaceId), ...incoming.map((i) => ({ ...i, workspaceId }))];
     };
 
-    if (body.kpis) store.kpis = replaceForWs(store.kpis, body.kpis);
-    if (body.dashboards) store.dashboards = replaceForWs(store.dashboards, body.dashboards);
-    if (body.anomalies) store.anomalies = replaceForWs(store.anomalies, body.anomalies);
-    if (body.recommendations) store.recommendations = replaceForWs(store.recommendations, body.recommendations);
-    if (body.goals) store.goals = replaceForWs(store.goals, body.goals);
-    if (body.scenarios) store.scenarios = replaceForWs(store.scenarios, body.scenarios);
-    if (body.stories) store.stories = replaceForWs(store.stories, body.stories);
-    if (body.reports) store.reports = replaceForWs(store.reports, body.reports);
-    if (body.scheduledReports) store.scheduledReports = replaceForWs(store.scheduledReports, body.scheduledReports);
-    if (body.notifications) store.notifications = replaceForWs(store.notifications, body.notifications);
+    if (body.kpis) currentStore().kpis = replaceForWs(currentStore().kpis, body.kpis);
+    if (body.dashboards) currentStore().dashboards = replaceForWs(currentStore().dashboards, body.dashboards);
+    if (body.anomalies) currentStore().anomalies = replaceForWs(currentStore().anomalies, body.anomalies);
+    if (body.recommendations) currentStore().recommendations = replaceForWs(currentStore().recommendations, body.recommendations);
+    if (body.goals) currentStore().goals = replaceForWs(currentStore().goals, body.goals);
+    if (body.scenarios) currentStore().scenarios = replaceForWs(currentStore().scenarios, body.scenarios);
+    if (body.stories) currentStore().stories = replaceForWs(currentStore().stories, body.stories);
+    if (body.reports) currentStore().reports = replaceForWs(currentStore().reports, body.reports);
+    if (body.scheduledReports) currentStore().scheduledReports = replaceForWs(currentStore().scheduledReports, body.scheduledReports);
+    if (body.notifications) currentStore().notifications = replaceForWs(currentStore().notifications, body.notifications);
 
-    saveStore(store);
+    saveStore(currentStore());
     res.json({ bundle: buildBundleForUser(perm.user, Boolean(perm.session.impersonatorUserId)) });
   });
 
   // Public Shared Dashboard read-only lookup (sanitized projection: no owner PII or raw cleaning snapshots)
   app.get('/api/shared/:token', (req, res) => {
-    const dash = store.dashboards.find((d) => d.shareToken === req.params.token && d.isPublicReadOnly);
+    const dash = currentStore().dashboards.find((d) => d.shareToken === req.params.token && d.isPublicReadOnly);
     if (!dash) {
       res.status(404).json({ error: 'Shared dashboard link is invalid or has been revoked.' });
       return;
     }
-    const rawDs = store.datasets.find((d) => d.id === dash.datasetId && d.workspaceId === dash.workspaceId) ?? null;
+    const rawDs = currentStore().datasets.find((d) => d.id === dash.datasetId && d.workspaceId === dash.workspaceId) ?? null;
     const dataset = rawDs
       ? {
           ...rawDs,
@@ -2217,12 +2328,12 @@ async function startServer() {
           cleaningHistory: [],
         }
       : null;
-    const kpis = store.kpis.filter((k) => k.workspaceId === dash.workspaceId);
-    const anomalies = store.anomalies.filter((a) => a.workspaceId === dash.workspaceId && a.datasetId === dash.datasetId);
-    const recommendations = store.recommendations.filter(
+    const kpis = currentStore().kpis.filter((k) => k.workspaceId === dash.workspaceId);
+    const anomalies = currentStore().anomalies.filter((a) => a.workspaceId === dash.workspaceId && a.datasetId === dash.datasetId);
+    const recommendations = currentStore().recommendations.filter(
       (r) => r.workspaceId === dash.workspaceId && r.datasetId === dash.datasetId
     );
-    const goals = store.goals.filter((g) => g.workspaceId === dash.workspaceId && g.datasetId === dash.datasetId);
+    const goals = currentStore().goals.filter((g) => g.workspaceId === dash.workspaceId && g.datasetId === dash.datasetId);
     res.json({ dashboard: dash, dataset, kpis, anomalies, recommendations, goals });
   });
 
@@ -2243,7 +2354,7 @@ async function startServer() {
     const perm = requireWorkspacePermission(req, res, workspaceId, ['OWNER', 'ADMIN', 'EDITOR', 'VIEWER']);
     if (!perm) return;
 
-    const ws = store.workspaces.find((w) => w.id === workspaceId);
+    const ws = currentStore().workspaces.find((w) => w.id === workspaceId);
     const limits = PLAN_LIMITS[ws?.plan ?? 'Pro'] ?? PLAN_LIMITS.Pro;
     if (getWorkspaceAiCount(ws) >= limits.aiRequests) {
       res.status(429).json({
@@ -2252,7 +2363,7 @@ async function startServer() {
       return;
     }
 
-    const dataset = store.datasets.find((d) => d.id === datasetId && d.workspaceId === workspaceId);
+    const dataset = currentStore().datasets.find((d) => d.id === datasetId && d.workspaceId === workspaceId);
     if (!dataset) {
       res.status(404).json({ error: 'Selected dataset not found in workspace.' });
       return;
@@ -2464,7 +2575,7 @@ Also propose 3 short analytical follow-up questions strictly answerable from col
 
       provenance = { ...provenance, aiInvolvement: `${modelUsed} narrative over verified deterministic engine execution` };
       const updatedAiCount = incrementWorkspaceAiCount(ws);
-      saveStore(store);
+      saveStore(currentStore());
 
       const message: AIAnalystMessage = {
         id: makeId('msg'),
@@ -2523,7 +2634,7 @@ Also propose 3 short analytical follow-up questions strictly answerable from col
     }
     const perm = requireWorkspacePermission(req, res, workspaceId, ['OWNER', 'ADMIN', 'EDITOR', 'VIEWER']);
     if (!perm) return;
-    const ws = store.workspaces.find((w) => w.id === workspaceId);
+    const ws = currentStore().workspaces.find((w) => w.id === workspaceId);
     const limits = PLAN_LIMITS[ws?.plan ?? 'Pro'] ?? PLAN_LIMITS.Pro;
     if (getWorkspaceAiCount(ws) >= limits.aiRequests) {
       res.status(429).json({
@@ -2531,7 +2642,7 @@ Also propose 3 short analytical follow-up questions strictly answerable from col
       });
       return;
     }
-    const anomaly = store.anomalies.find((a) => a.id === anomalyId && a.workspaceId === workspaceId);
+    const anomaly = currentStore().anomalies.find((a) => a.id === anomalyId && a.workspaceId === workspaceId);
     if (!anomaly) {
       res.status(404).json({ error: 'Anomaly not found.' });
       return;
@@ -2554,7 +2665,7 @@ Severity: ${anomaly.severity}`,
       const explanation = (resp.text ?? '').trim();
       anomaly.aiExplanation = explanation;
       const updatedAiCount = incrementWorkspaceAiCount(ws);
-      saveStore(store);
+      saveStore(currentStore());
       res.json({ explanation, aiRequestsCount: updatedAiCount });
     } catch (error) {
       const info = parseGeminiError(error);
@@ -2576,7 +2687,7 @@ Severity: ${anomaly.severity}`,
     }
     const perm = requireWorkspacePermission(req, res, workspaceId, ['OWNER', 'ADMIN', 'EDITOR']);
     if (!perm) return;
-    const ws = store.workspaces.find((w) => w.id === workspaceId);
+    const ws = currentStore().workspaces.find((w) => w.id === workspaceId);
     const limits = PLAN_LIMITS[ws?.plan ?? 'Pro'] ?? PLAN_LIMITS.Pro;
     if (getWorkspaceAiCount(ws) >= limits.aiRequests) {
       res.status(429).json({
@@ -2585,23 +2696,23 @@ Severity: ${anomaly.severity}`,
       return;
     }
 
-    const dataset = store.datasets.find((d) => d.id === datasetId && d.workspaceId === workspaceId);
+    const dataset = currentStore().datasets.find((d) => d.id === datasetId && d.workspaceId === workspaceId);
     if (!dataset) {
       res.status(404).json({ error: 'Dataset not found.' });
       return;
     }
     const dashboard =
-      store.dashboards.find((d) => d.id === dashboardId && d.workspaceId === workspaceId) ??
-      store.dashboards.find((d) => d.workspaceId === workspaceId);
+      currentStore().dashboards.find((d) => d.id === dashboardId && d.workspaceId === workspaceId) ??
+      currentStore().dashboards.find((d) => d.workspaceId === workspaceId);
     const profile = profileDataset(dataset);
     const quality = evaluateDataQuality(dataset, profile);
-    const kpiSummaries = store.kpis
+    const kpiSummaries = currentStore().kpis
       .filter((k) => k.datasetId === dataset.id && k.workspaceId === workspaceId)
       .map((k) => {
         const r = calculateKPI(dataset, k);
         return `${k.name}: ${r.formattedValue}${r.growthPct !== null && r.growthPct !== undefined ? ` (MoM ${r.growthPct.toFixed(1)}%)` : ''}`;
       });
-    const anomalies = store.anomalies.filter((a) => a.datasetId === dataset.id && a.workspaceId === workspaceId).slice(0, 3);
+    const anomalies = currentStore().anomalies.filter((a) => a.datasetId === dataset.id && a.workspaceId === workspaceId).slice(0, 3);
     const dateCol = dataset.columns.find((c) => c.type === 'date')?.name;
     const numCol = dataset.columns.find((c) => c.type === 'number')?.name;
     let forecastText = 'No multi-period time forecast available.';
@@ -2669,9 +2780,9 @@ Never invent metrics or unsupported causality. Identify forecasts as forecasts.`
           evidenceSummary: `${kpiSummaries.length} KPIs, ${anomalies.length} anomalies`,
         }),
       };
-      store.stories = [story, ...store.stories.filter((s) => !(s.datasetId === dataset.id && s.workspaceId === workspaceId))];
+      currentStore().stories = [story, ...currentStore().stories.filter((s) => !(s.datasetId === dataset.id && s.workspaceId === workspaceId))];
       incrementWorkspaceAiCount(ws);
-      saveStore(store);
+      saveStore(currentStore());
       res.json({ story, bundle: buildBundleForUser(perm.user, Boolean(perm.session.impersonatorUserId)) });
     } catch (error) {
       const info = parseGeminiError(error);
@@ -2687,7 +2798,7 @@ Never invent metrics or unsupported causality. Identify forecasts as forecasts.`
 
   // Error handler for API routes (sanitized message, structured log)
   app.use('/api', (err: Error, req: Request, res: Response, _next: NextFunction) => {
-    recordServerError(req, 500, err.message || 'Internal server error.');
+    if (!pool || requestState.getStore()) recordServerError(req, 500, err.message || 'Internal server error.');
     res.status(500).json({ error: sanitizePublicError(err) });
   });
 
@@ -2709,23 +2820,20 @@ Never invent metrics or unsupported causality. Identify forecasts as forecasts.`
   }
 
   // Scheduled automatic backup snapshot every 15 minutes
-  const backupInterval = setInterval(() => {
+  const backupInterval = setInterval(async () => {
     try {
-      createBackupSnapshot(DATA_DIR, store as unknown as Record<string, unknown>, 'scheduled-15m');
-    } catch {
-      // non-fatal background snapshot
-    }
+      const snapshot = pool ? (await transaction(pool,readState)).archive.store : currentStore();
+      createBackupSnapshot(DATA_DIR, snapshot as Record<string,unknown>, 'scheduled-15m');
+    } catch { console.error('Scheduled snapshot failed. Check storage and permissions.'); }
   }, 15 * 60 * 1000);
   backupInterval.unref();
 
   const gracefulFlush = () => {
-    try {
-      saveStore(store);
-      saveSessions();
-    } catch {
-      // ignore during exit
-    }
+    if (pool) return;
+    saveStore(currentStore());
+    saveSessions();
   };
+
   process.on('SIGTERM', () => {
     gracefulFlush();
     process.exit(0);
@@ -2738,7 +2846,7 @@ Never invent metrics or unsupported causality. Identify forecasts as forecasts.`
   httpServer.listen(PORT, '0.0.0.0', () => {
     const encConfigured = getEncryptionKeyInfo().configured;
     console.log(`Datara server running on http://localhost:${PORT} (encryptionAtRest=${encConfigured})`);
-    if (process.env.K_SERVICE && !(process.env.DATARA_DATA_DIR ?? '').trim()) {
+    if (!pool && process.env.K_SERVICE && !(process.env.DATARA_DATA_DIR ?? '').trim()) {
       console.warn(
         '[Datara Persistence Warning] Running on Cloud Run with local container storage (./data). ' +
           'Container filesystem writes are ephemeral across revisions/restarts; mount persistent storage or configure DATARA_DATA_DIR / external database for multi-instance persistence.'

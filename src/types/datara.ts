@@ -694,6 +694,7 @@ export interface PlatformUserDetailResponse {
 }
 
 export interface WorkspaceBundle {
+  syncVersions?: Record<string,string>;
   user: UserAccount;
   workspaces: Workspace[];
   activeWorkspaceId: string;

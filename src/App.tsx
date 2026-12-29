@@ -809,7 +809,7 @@ export function App() {
   const syncWorkspaceEntities = async (payload: Partial<WorkspaceBundle>) => {
     setWorkspaceError(null);
     try {
-      const updated = await dataraApi.syncWorkspace(bundle.activeWorkspaceId, payload);
+      const updated = await dataraApi.syncWorkspace(bundle.activeWorkspaceId, {...payload, syncVersions:bundle.syncVersions});
       applyBundle(updated);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to save workspace changes.';

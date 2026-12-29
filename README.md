@@ -1,5 +1,7 @@
 # Datara
 
+**Storage setup** ? Read [Backup and Supabase cutover](MIGRATION.md) before starting. New JSON installations require an explicit one-time `DATARA_INIT_EMPTY=true`. Keep it disabled for existing installations.
+
 **AI-Assisted Business Intelligence & Deterministic Data Analytics SaaS**
 
 [![TypeScript](https://img.shields.io/badge/TypeScript-7.0-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
@@ -74,7 +76,7 @@ Verified from `package.json` and source files:
 | **Backend** | Node.js, Express `^4.21.2`, `tsx` `^4.21.0`, `dotenv` `^17.2.3` |
 | **AI SDK** | `@google/genai` `^3.7.0` (`gemini-4-hydrogen` primary, `gemini-3.1-flash-lite` fallback) |
 | **Security & Crypto** | Node built-in `node:crypto` (AES-256-GCM, `scrypt`, `timingSafeEqual`, SHA-256) |
-| **Storage** | Atomic JSON file persistence (`data/datara-store.json`, `data/datara-sessions.json`, `data/backups/`) |
+| **Storage** | PostgreSQL or atomic JSON file persistence (`data/datara-store.json`, `data/datara-sessions.json`, `data/backups/`) |
 
 ---
 
@@ -220,14 +222,14 @@ This runs `tsx server.ts`, starting the Express API and Vite middleware together
 |---|---|---|
 | `GEMINI_API_KEY` | **Required for AI features** *(Optional for deterministic BI)* | Enables server-side Gemini calls (`@google/genai`) for AI Data Analyst narratives, anomaly explanations, and Executive Stories. Never exposed to browser bundles. If unset or set to `MY_GEMINI_API_KEY`, deterministic analytics continue working and AI requests surface a configuration warning. |
 | `APP_URL` | **Injected in AI Studio / Optional locally** | Hosting URL where the applet runs (injected automatically by AI Studio / Cloud Run). |
-| `PLATFORM_OWNER_EMAIL` | **Optional (Recommended for production)** | Email address automatically granted `PLATFORM_OWNER` privileges for the global Admin Console. If omitted, the first non-demo registered user can perform a one-time claim from **Account & Plan** (disabled for demo accounts and once claimed). |
+| `PLATFORM_OWNER_EMAIL` | **Optional (Recommended for production)** | Email address automatically granted `PLATFORM_OWNER` privileges for the global Admin Console. If omitted, a first claim requires PLATFORM_OWNER_SETUP_KEY. |
 | `DATA_ENCRYPTION_KEY` | **Recommended for production** *(Optional locally)* | Secret string of **16+ characters** (recommended: 32 random bytes / 64 hex chars via `openssl rand -hex 32`), derived via `scrypt` into a 256-bit AES-256-GCM key. Encrypts `datara-store.json`, `datara-sessions.json`, and `*.enc.json` backups at rest. Legacy plaintext stores auto-encrypt on startup once configured. |
 | `SMTP_WEBHOOK_URL` | **Optional** | HTTPS webhook URL for delivering 6-digit Email OTP login codes. Standard password registration and sign-in work normally without it; when omitted, Email OTP endpoints return HTTP `503` gracefully (`otpEmailAvailable: false`). |
 
 **Additional optional server variables supported in `server.ts`:**
 - `PORT` (default: `3000`) — HTTP listen port.
 - `DATARA_DATA_DIR` (default: `./data`) — Directory for store, session snapshots, and backups.
-- `PLATFORM_OWNER_SETUP_KEY` — Optional secret required during one-time `/api/platform-owner/claim` when `PLATFORM_OWNER_EMAIL` is unset.
+- `PLATFORM_OWNER_SETUP_KEY` — Secret required during one-time `/api/platform-owner/claim` when `PLATFORM_OWNER_EMAIL` is unset.
 - `NODE_ENV` — Set to `production` to serve static `dist/` instead of Vite dev middleware.
 - `ALLOW_TEST_OTP_PREVIEW` — Test-only flag (`"true"`) used in isolated verification when testing OTP code issuance without an external webhook.
 
@@ -313,7 +315,7 @@ Datara is structured for **Google AI Studio / Cloud Run** or any Node.js contain
 4. **Health Check:**
    - Query `GET /api/health` to verify `{ ok: true, encryptionAtRest, otpEmailAvailable, platformOwnerConfigured, aiConfigured }` without exposing secret values.
 5. **Storage Persistence Note:**
-   - Datara currently stores state and backups on the local filesystem (`DATARA_DATA_DIR`, default `./data`). In ephemeral/scale-to-zero Cloud Run revisions without a mounted persistent volume, local filesystem writes do not persist across container replacements.
+   - In JSON mode Datara stores state and backups on the local filesystem (`DATARA_DATA_DIR`, default `./data`). In ephemeral/scale-to-zero Cloud Run revisions without a mounted persistent volume, local filesystem writes do not persist across container replacements.
 
 ---
 
@@ -336,7 +338,7 @@ Datara is an active full-stack BI & analytics application with a working React 1
 - [x] AES-256-GCM at-rest encryption and SHA-256-verified backup/restore
 
 ### Planned
-- [ ] External database persistence (managed SQL / document store) for stateless multi-instance scaling
+- [ ] Move remaining in-memory OTP and login throttling state to shared storage before multi-instance scaling
 - [ ] Background job execution for scheduled report email delivery (scheduled configurations are currently stored in-app)
 - [ ] Streaming / chunked ingestion for datasets exceeding current 15 MB / 50,000-row upload limits
 - [ ] Additional SSO / OAuth login providers
