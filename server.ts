@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { compileReports, scheduleConfig } from './server/reports';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { seal, validateStore, type Archive } from './server/archive';
 import { connect, readState, writeState, transaction, Conflict } from './server/postgres';
@@ -168,7 +169,7 @@ function loadSessions(): void {
       saveSessions();
     }
   } catch {
-    throw Error('Unreadable currentSessions(). Check encryption key and restore a verified copy.');
+    throw Error('Unreadable sessions. Check encryption key and restore a verified copy.');
   }
 
 }
@@ -510,7 +511,14 @@ function toPublicUser(u: StoredUser): UserAccount {
   };
 }
 
+// Free local analytics is the default, even when hosting injects an API key.
+function externalNarratives() {
+  return process.env.DATARA_EXTERNAL_AI === 'true' && Boolean(process.env.GEMINI_API_KEY?.trim()) &&
+    process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY';
+}
+
 function getGeminiClient(): GoogleGenAI {
+  if (!externalNarratives()) throw Error('External narratives are disabled.');
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     throw new Error('GEMINI_API_KEY is not configured. Please add it in Settings > Secrets.');
@@ -837,7 +845,9 @@ const syncKeys = [
 function syncVersions(workspaceId:string) {
   return Object.fromEntries(syncKeys.map(key => {
     const items = currentStore()[key].filter(item=>item.workspaceId === workspaceId);
-    return [key,crypto.createHash('sha256').update(JSON.stringify(items)).digest('hex')];
+    return [key,crypto.createHash('sha256').update(JSON.stringify(items, (_, value) =>
+      value && typeof value === 'object' && !Array.isArray(value)
+        ? Object.fromEntries(Object.keys(value).sort().map(k=>[k,value[k]])) : value)).digest('hex')];
   }));
 }
 
@@ -1025,9 +1035,7 @@ async function startServer() {
       Boolean((process.env.SMTP_WEBHOOK_URL ?? '').trim()) || process.env.ALLOW_TEST_OTP_PREVIEW === 'true';
     const platformOwnerConfigured =
       Boolean((process.env.PLATFORM_OWNER_EMAIL ?? '').trim()) || Boolean(currentStore().platformOwnerUserId);
-    const aiConfigured = Boolean(
-      (process.env.GEMINI_API_KEY ?? '').trim() && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'
-    );
+    const aiConfigured = externalNarratives();
     const persistentDataDirConfigured = Boolean((process.env.DATARA_DATA_DIR ?? '').trim());
     const ephemeralStorageRisk = Boolean(!pool && process.env.K_SERVICE && !persistentDataDirConfigured);
     res.json({
@@ -2290,6 +2298,17 @@ async function startServer() {
         return;
       }
     }
+    if (body.scheduledReports) {
+      const existing = new Map(currentStore().scheduledReports.filter(c=>c.workspaceId === workspaceId).map(c=>[c.id,c]));
+      if (body.scheduledReports.some(c=>!allowedDatasetIds.has(c.datasetId) ||
+          typeof c.reportTitle !== 'string' || !c.reportTitle.trim() || c.reportTitle.length > 240 ||
+          !['Daily','Weekly','Monthly'].includes(c.frequency) || typeof c.enabled !== 'boolean' ||
+          (c.dashboardId && !currentStore().dashboards.some(d=>d.id===c.dashboardId && d.workspaceId===workspaceId && d.datasetId===c.datasetId)))) {
+        res.status(400).json({error:'Check the report title, dataset, dashboard and frequency.'});
+        return;
+      }
+      body.scheduledReports = body.scheduledReports.map(c=>scheduleConfig(c,existing.get(c.id)));
+    }
     const replaceForWs = <T extends { workspaceId: string }>(arr: T[], incoming?: T[]): T[] => {
       if (!incoming) return arr;
       return [...arr.filter((item) => item.workspaceId !== workspaceId), ...incoming.map((i) => ({ ...i, workspaceId }))];
@@ -2308,6 +2327,19 @@ async function startServer() {
 
     saveStore(currentStore());
     res.json({ bundle: buildBundleForUser(perm.user, Boolean(perm.session.impersonatorUserId)) });
+  });
+
+  app.post('/api/workspace/:workspaceId/reports/:id/run', (req,res)=>{
+    const {workspaceId,id} = req.params;
+    const perm = requireWorkspacePermission(req,res,workspaceId,['OWNER','ADMIN','EDITOR']);
+    if (!perm) return;
+    const state = currentStore();
+    const cfg = state.scheduledReports.find(c=>c.workspaceId===workspaceId && c.id===id);
+    if (!cfg) { res.status(404).json({error:'Schedule not found.'}); return; }
+    const updated = compileReports(state,new Date(),cfg);
+    saveStore(updated);
+    Object.assign(state,updated);
+    res.json({bundle:buildBundleForUser(perm.user,Boolean(perm.session.impersonatorUserId))});
   });
 
   // Public Shared Dashboard read-only lookup (sanitized projection: no owner PII or raw cleaning snapshots)
@@ -2356,7 +2388,7 @@ async function startServer() {
 
     const ws = currentStore().workspaces.find((w) => w.id === workspaceId);
     const limits = PLAN_LIMITS[ws?.plan ?? 'Pro'] ?? PLAN_LIMITS.Pro;
-    if (getWorkspaceAiCount(ws) >= limits.aiRequests) {
+    if (externalNarratives() && getWorkspaceAiCount(ws) >= limits.aiRequests) {
       res.status(429).json({
         error: `${ws?.plan ?? 'Pro'} plan AI request quota (${limits.aiRequests}) reached. Upgrade plan to continue.`,
       });
@@ -2524,6 +2556,16 @@ async function startServer() {
       dateCols[0] && numericCols[0] ? `Forecast ${numericCols[0]} for the next 6 periods` : `Summarize ${dataset.name}`,
     ].slice(0, 3);
 
+    if (!externalNarratives()) {
+      const message: AIAnalystMessage = {
+        id:makeId('msg'), role:'assistant', content:verifiedResultText || 'No matching calculation was found.',
+        intent:plan.intent, format, tableData, chartData, followUpQuestions:defaultFollowUps,
+        provenance:{...provenance, label:'Calculated by Datara', aiInvolvement:'Local calculation only'},
+        timestamp:new Date().toISOString()
+      };
+      res.json({message,aiRequestsCount:getWorkspaceAiCount(ws)});
+      return;
+    }
     // Step 3: Single Gemini narrative call grounded strictly in verified deterministic output
     try {
       const ai = getGeminiClient();
@@ -2601,7 +2643,7 @@ Also propose 3 short analytical follow-up questions strictly answerable from col
         info.status === 400 || info.status === 401 || info.status === 403 || info.message.includes('GEMINI_API_KEY')
           ? 'Verify or configure a valid GEMINI_API_KEY in Settings > Secrets.'
           : info.quotaExhausted
-            ? 'Free-tier Gemini API quota exceeded. Add a billing-enabled API key in Settings > Secrets to restore AI narrative commentary.'
+            ? 'Narrative quota reached. Local calculations remain available.'
             : 'Upstream Gemini service is temporarily unavailable.';
       const deterministicProvenance = {
         ...provenance,
@@ -2636,7 +2678,7 @@ Also propose 3 short analytical follow-up questions strictly answerable from col
     if (!perm) return;
     const ws = currentStore().workspaces.find((w) => w.id === workspaceId);
     const limits = PLAN_LIMITS[ws?.plan ?? 'Pro'] ?? PLAN_LIMITS.Pro;
-    if (getWorkspaceAiCount(ws) >= limits.aiRequests) {
+    if (externalNarratives() && getWorkspaceAiCount(ws) >= limits.aiRequests) {
       res.status(429).json({
         error: `${ws?.plan ?? 'Pro'} plan AI request quota (${limits.aiRequests}) reached. Upgrade plan to continue.`,
       });
@@ -2645,6 +2687,11 @@ Also propose 3 short analytical follow-up questions strictly answerable from col
     const anomaly = currentStore().anomalies.find((a) => a.id === anomalyId && a.workspaceId === workspaceId);
     if (!anomaly) {
       res.status(404).json({ error: 'Anomaly not found.' });
+      return;
+    }
+    if (!externalNarratives()) {
+      const explanation = `${anomaly.metricColumn} in ${anomaly.dimensionLabel} measured ${anomaly.observedValue} against a mean of ${anomaly.baselineMean} (z-score ${anomaly.zScore}). Check the source rows and compare adjacent periods before drawing conclusions about the cause.`;
+      res.json({explanation,aiRequestsCount:getWorkspaceAiCount(ws)});
       return;
     }
     try {
@@ -2689,7 +2736,7 @@ Severity: ${anomaly.severity}`,
     if (!perm) return;
     const ws = currentStore().workspaces.find((w) => w.id === workspaceId);
     const limits = PLAN_LIMITS[ws?.plan ?? 'Pro'] ?? PLAN_LIMITS.Pro;
-    if (getWorkspaceAiCount(ws) >= limits.aiRequests) {
+    if (externalNarratives() && getWorkspaceAiCount(ws) >= limits.aiRequests) {
       res.status(429).json({
         error: `${ws?.plan ?? 'Pro'} plan AI request quota (${limits.aiRequests}) reached. Upgrade plan to continue.`,
       });
@@ -2701,9 +2748,8 @@ Severity: ${anomaly.severity}`,
       res.status(404).json({ error: 'Dataset not found.' });
       return;
     }
-    const dashboard =
-      currentStore().dashboards.find((d) => d.id === dashboardId && d.workspaceId === workspaceId) ??
-      currentStore().dashboards.find((d) => d.workspaceId === workspaceId);
+    const candidates = currentStore().dashboards.filter(d=>d.workspaceId===workspaceId && d.datasetId===dataset.id);
+    const dashboard = candidates.find(d=>d.id===dashboardId) ?? candidates[0];
     const profile = profileDataset(dataset);
     const quality = evaluateDataQuality(dataset, profile);
     const kpiSummaries = currentStore().kpis
@@ -2724,7 +2770,19 @@ Severity: ${anomaly.severity}`,
       }
     }
 
+    const remote = externalNarratives();
     try {
+      let source = 'Local calculations';
+      let parsed: Record<string,string> = {
+        executive_summary: `${dataset.name} has ${profile.rowCount} rows across ${profile.columnCount} columns. The quality score is ${quality.overallScore}%.`,
+        what_happened: `The current snapshot contains ${profile.missingValues} missing cells and ${profile.duplicateRows} duplicate rows.`,
+        key_drivers: kpiSummaries.join('\n') || 'No KPIs are defined for this dataset.',
+        risks: anomalies.map(a=>a.metricColumn + ' in ' + a.dimensionLabel + ' measured ' + a.observedValue + ' against a mean of ' + a.baselineMean + '.').join('\n') || 'No anomalies were flagged.',
+        outlook: forecastText,
+        recommended_actions: quality.issues.slice(0,3).map(i=>'Review ' + i.title + ' (' + i.affectedCount + ' affected).').join('\n') ||
+          'Compare the current KPIs with the previous reporting period.'
+      };
+      if (remote) {
       const ai = getGeminiClient();
       const { result: resp, modelUsed } = await generateWithModelFallback((model) =>
         ai.models.generateContent({
@@ -2753,7 +2811,12 @@ Never invent metrics or unsupported causality. Identify forecasts as forecasts.`
           },
         })
       );
-      const parsed = parseGeminiJson<Record<string, string>>(resp.text, {});
+      const narrative = parseGeminiJson<Record<string, string>>(resp.text, {});
+      for (const key of Object.keys(parsed)) {
+        if (typeof narrative[key] === 'string' && narrative[key].trim()) parsed[key] = narrative[key];
+      }
+      source = modelUsed;
+      }
       const story: DashboardStory = {
         id: makeId('story'),
         workspaceId,
@@ -2770,18 +2833,18 @@ Never invent metrics or unsupported causality. Identify forecasts as forecasts.`
           { id: makeId('sec'), key: 'recommended_actions', title: 'Recommended Actions', content: parsed.recommended_actions || '', evidenceRef: 'Evidence-Backed Recommendations', visible: true },
         ],
         provenance: buildProvenance({
-          label: 'AI interpretation',
+          label: remote ? 'AI interpretation' : 'Calculated by Datara',
           dataset,
           sourceColumns: dataset.columns.slice(0, 4).map((c) => c.name),
           operation: 'Executive Story Narrative',
           formula: 'Grounded narrative synthesis from deterministic KPIs, quality, anomalies, and forecast',
           rowsConsidered: dataset.rows.length,
-          aiInvolvement: `${modelUsed} narrative synthesis`,
+          aiInvolvement: remote ? source + ' narrative synthesis' : 'Local calculations only',
           evidenceSummary: `${kpiSummaries.length} KPIs, ${anomalies.length} anomalies`,
         }),
       };
       currentStore().stories = [story, ...currentStore().stories.filter((s) => !(s.datasetId === dataset.id && s.workspaceId === workspaceId))];
-      incrementWorkspaceAiCount(ws);
+      if (remote) incrementWorkspaceAiCount(ws);
       saveStore(currentStore());
       res.json({ story, bundle: buildBundleForUser(perm.user, Boolean(perm.session.impersonatorUserId)) });
     } catch (error) {
@@ -2818,6 +2881,37 @@ Never invent metrics or unsupported causality. Identify forecasts as forecasts.`
       res.sendFile(path.resolve(distDir, 'index.html'));
     });
   }
+
+  // One catch-up snapshot per overdue schedule. No external mail or hosted job service.
+  let compiling = false;
+  const tickReports = async () => {
+    if (compiling) return;
+    compiling = true;
+    try {
+      const now = new Date();
+      if (pool) {
+        await transaction(pool,async db=>{
+          const due = await db.query(`select 1 from datara."scheduledReports"
+            where payload @> '{"automatic":true,"enabled":true}' and payload->>'nextRunAt' <= $1 limit 1`,[now.toISOString()]);
+          if (!due.rows.length) return;
+          const before = await readState(db);
+          const state = before.archive.store as DataraStore;
+          const updated = compileReports(state,now);
+          if (updated !== state) await writeState(db,{...before.archive,store:updated},before);
+        });
+      } else {
+        const state = currentStore();
+        const updated = compileReports(state,now);
+        if (state !== updated) {
+          saveStore(updated);
+          Object.assign(state,updated);
+        }
+      }
+    } catch { console.error('Scheduled report check failed. Retrying in one minute.'); }
+    finally { compiling = false; }
+  };
+  void tickReports();
+  setInterval(tickReports,60000).unref();
 
   // Scheduled automatic backup snapshot every 15 minutes
   const backupInterval = setInterval(async () => {

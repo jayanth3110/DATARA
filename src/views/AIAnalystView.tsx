@@ -110,7 +110,7 @@ export const AIAnalystView: React.FC<AIAnalystViewProps> = ({
           <div>
             <h2 className="text-sm font-semibold text-slate-900">AI Data Analyst</h2>
             <p className="mt-1 text-xs leading-relaxed text-slate-500">
-              Natural-language questions compile into deterministic calculations before Gemini generates the narrative.
+              Ask about a metric, trend or data quality. Datara calculates the results from your dataset.
             </p>
           </div>
 

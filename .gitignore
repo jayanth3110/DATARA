@@ -22,3 +22,5 @@ data/
 datara-store.json*
 datara-sessions.json*
 *.dump
+/recovery-local/
+/DATARA-*.zip

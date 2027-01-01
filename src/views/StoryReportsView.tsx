@@ -130,11 +130,11 @@ export const StoryReportsView: React.FC<StoryReportsViewProps> = ({
     setStoryError(null);
     setGeneratingStory(true);
     try {
-      const dashId = dashboards[0]?.id ?? 'default';
+      const dashId = dashboards.find(d=>d.datasetId===dataset.id)?.id ?? 'default';
       const updatedBundle = await dataraApi.generateStory(workspaceId, dashId, dataset.id);
       onBundleSync(updatedBundle);
     } catch (err) {
-      setStoryError(err instanceof Error ? err.message : 'Unable to generate AI story.');
+      setStoryError(err instanceof Error ? err.message : 'Unable to generate story.');
     } finally {
       setGeneratingStory(false);
     }
@@ -219,7 +219,7 @@ export const StoryReportsView: React.FC<StoryReportsViewProps> = ({
         id: makeId('rep'),
         workspaceId,
         datasetId: dataset.id,
-        dashboardId: dashboards[0]?.id,
+        dashboardId: dashboards.find(d=>d.datasetId===dataset.id)?.id,
         title: repTitle.trim(),
         reportingPeriod: repPeriod.trim() || 'Current Period',
         executiveSummary:
@@ -252,45 +252,11 @@ export const StoryReportsView: React.FC<StoryReportsViewProps> = ({
     setStoryError(null);
     setSaving(true);
     try {
-      const now = new Date().toISOString();
-      const snap: SavedReport = {
-        id: makeId('rep'),
-        workspaceId,
-        datasetId: dataset.id,
-        dashboardId: cfg.dashboardId,
-        title: `${cfg.reportTitle} (${now.slice(0, 10)})`,
-        reportingPeriod: `${cfg.frequency} Run`,
-        executiveSummary:
-          activeStory?.sections[0]?.content ??
-          `Snapshot compiled on ${new Date(now).toLocaleDateString()} for ${dataset.name}.`,
-        includedSections: ['Executive Summary', 'KPIs', 'Data Quality'],
-        generatedAt: now,
-        generatedBy: userName,
-        provenance: buildProvenance({
-          dataset,
-          sourceColumns: [],
-          operation: 'Manual Run-Now Report Evaluation',
-          formula: 'On-demand snapshot compiler',
-          rowsConsidered: dataset.rows.length,
-          evidenceSummary: `Manual run of "${cfg.reportTitle}"`,
-        }),
-      };
-      await onSaveReports([snap, ...reports]);
-      await onSaveScheduled(
-        scheduledReports.map((s) =>
-          s.id === cfg.id
-            ? {
-                ...s,
-                lastRunAt: now,
-                lastRunStatus: 'Success',
-                executionHistory: [
-                  { id: makeId('exec'), runAt: now, status: 'Success' as const, note: `Compiled report "${snap.title}"` },
-                  ...s.executionHistory,
-                ].slice(0, 10),
-              }
-            : s
-        )
-      );
+      const updated = await dataraApi.runReport(workspaceId,cfg.id);
+      onBundleSync(updated);
+      if (updated.scheduledReports.find(c=>c.id===cfg.id)?.lastRunStatus === 'Failed') {
+        setStoryError('Report failed. Check the execution history for details.');
+      }
     } catch (err) {
       setStoryError(err instanceof Error ? err.message : 'Unable to run scheduled report.');
     } finally {
@@ -309,9 +275,10 @@ export const StoryReportsView: React.FC<StoryReportsViewProps> = ({
         workspaceId,
         reportTitle: schedTitle.trim(),
         datasetId: dataset.id,
-        dashboardId: dashboards[0]?.id,
+        dashboardId: dashboards.find(d=>d.datasetId===dataset.id)?.id,
         frequency: schedFreq,
-        deliveryNote: 'In-app Run-Now Evaluator',
+        automatic: true,
+        deliveryNote: 'In-app report',
         enabled: true,
         executionHistory: [],
       };
@@ -356,7 +323,7 @@ export const StoryReportsView: React.FC<StoryReportsViewProps> = ({
             className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-md bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap cursor-pointer"
           >
             <Sparkles className="w-3.5 h-3.5" />
-            {generatingStory ? 'Generating Story…' : 'Regenerate Story with AI'}
+            {generatingStory ? 'Generating Story…' : 'Generate story'}
           </button>
         )}
       </div>
@@ -439,7 +406,7 @@ export const StoryReportsView: React.FC<StoryReportsViewProps> = ({
             </div>
           ) : (
             <div className="rounded-lg border border-slate-200 bg-white p-12 text-center text-xs text-slate-500">
-              Click &ldquo;Regenerate Story with AI&rdquo; to compile an executive story for {dataset.name}.
+              Click &ldquo;Generate story&rdquo; to compile an executive story for {dataset.name}.
             </div>
           )}
         </div>
@@ -576,8 +543,8 @@ export const StoryReportsView: React.FC<StoryReportsViewProps> = ({
       {tab === 'scheduled' && (
         <div className="space-y-4">
           <div className="rounded-md border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
-            <strong className="text-emerald-800">Evaluator Mode:</strong> Scheduled report configurations execute via an interactive{' '}
-            <strong>Run Now</strong> trigger inside the studio.
+            <strong>In-app delivery.</strong> Reports run at midnight UTC daily, on Mondays or on the first of the month.
+            If the server is offline, one catch-up report runs when it starts. No email is sent.
           </div>
 
           <div className="overflow-hidden rounded-lg border border-slate-200 bg-white grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-slate-200">
@@ -611,7 +578,7 @@ export const StoryReportsView: React.FC<StoryReportsViewProps> = ({
                 disabled={!canEdit || saving}
                 className="w-full px-4 py-2 text-xs font-semibold rounded-md bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
               >
-                {saving ? 'Saving…' : 'Save Schedule Config'}
+                {saving ? 'Saving…' : 'Schedule report'}
               </button>
             </form>
 
@@ -626,7 +593,8 @@ export const StoryReportsView: React.FC<StoryReportsViewProps> = ({
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div>
                       <div className="text-[11px] text-slate-500">
-                        {cfg.frequency} · {cfg.enabled ? 'Enabled' : 'Paused'}
+                        {cfg.frequency} · {!cfg.automatic ? 'Manual only' : cfg.enabled ? 'Enabled' : 'Paused'}
+                        {cfg.nextRunAt && cfg.enabled && cfg.automatic ? ' / Next ' + new Date(cfg.nextRunAt).toLocaleString() : ''}
                         {cfg.lastRunAt ? ` · Last run: ${new Date(cfg.lastRunAt).toLocaleString()}` : ''}
                       </div>
                       <h4 className="text-sm font-semibold text-slate-900 mt-0.5 flex items-center gap-1.5">
@@ -642,6 +610,20 @@ export const StoryReportsView: React.FC<StoryReportsViewProps> = ({
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-emerald-700 text-white hover:bg-emerald-800 disabled:opacity-40 cursor-pointer"
                       >
                         <Play className="w-3 h-3" /> Run Now
+                      </button>
+                      <button type="button" disabled={!canEdit || saving}
+                        className="rounded border border-slate-300 px-3 py-1.5 text-xs disabled:opacity-40"
+                        onClick={async()=>{
+                          setSaving(true);
+                          setStoryError(null);
+                          try {
+                            await onSaveScheduled(scheduledReports.map(s=>s.id===cfg.id ?
+                              {...s,automatic:true,enabled:!s.automatic || !s.enabled} : s));
+                          } catch (err) {
+                            setStoryError(err instanceof Error ? err.message : 'Schedule update failed.');
+                          } finally { setSaving(false); }
+                        }}>
+                        {!cfg.automatic ? 'Enable' : cfg.enabled ? 'Pause' : 'Resume'}
                       </button>
                       {canEdit && (
                         <button

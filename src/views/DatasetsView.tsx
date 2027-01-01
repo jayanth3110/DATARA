@@ -334,7 +334,7 @@ export const DatasetsView: React.FC<DatasetsViewProps> = ({
                 {isDragging ? 'Release file to preview and profile' : 'Drop CSV, Excel (.xlsx/.xls), or JSON here'}
               </p>
               <p className="text-[11px] text-slate-500 truncate">
-                Up to 15 MB · Schema detection, type inference, and 5-dimension profiling run on import
+                Up to 15 MB, 100,000 rows and 200 columns · Schema detection, type inference, and 5-dimension profiling run on import
               </p>
             </div>
           </div>

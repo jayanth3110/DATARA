@@ -459,6 +459,8 @@ export interface ScheduledReportConfig {
   dashboardId?: string;
   frequency: 'Daily' | 'Weekly' | 'Monthly';
   deliveryNote: string;
+  automatic?: boolean;
+  nextRunAt?: string;
   enabled: boolean;
   lastRunAt?: string;
   lastRunStatus?: 'Success' | 'Failed';

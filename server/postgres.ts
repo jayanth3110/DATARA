@@ -34,14 +34,21 @@ export async function transaction<T>(pool: Pool, run: (db: Sql) => Promise<T>) {
   } finally { db.release(); }
 }
 
+// All identifiers come from the fixed archive schema. Read one consistent snapshot.
+const snapshotSql = [
+  "select -1 as bucket, -1 as position, revision::text as revision, settings as payload from datara.state",
+  ...names.map((name, i) => `select ${i}, position, null::text, payload from datara."${name}"`)
+].join(' union all ') + ' order by bucket, position';
+
 export async function readState(db: Sql) {
-  const state = (await db.query('select revision::text, settings from datara.state')).rows[0];
-  if (!state) throw Error('Database not initialized. Import a verified archive first.');
-  const a: Archive = {store:state.settings, sessions:[]};
-  for (const n of names) {
-    const list = (await db.query('select payload from datara."' + n + '" order by position')).rows.map(r => r.payload);
-    if (n === 'sessions') a.sessions = list;
-    else a.store[n] = list;
+  const result = (await db.query(snapshotSql)).rows;
+  const state = result[0];
+  if (state?.bucket !== -1) throw Error('Database not initialized. Import a verified archive first.');
+  const a: Archive = {store:state.payload, sessions:[]};
+  for (const n of collections) a.store[n] = [];
+  for (let i=1; i<result.length; i++) {
+    const row = result[i];
+    rows(a,names[row.bucket]).push(row.payload);
   }
   return {revision:String(state.revision), archive:validateArchive(a)};
 }
@@ -60,17 +67,20 @@ export async function writeState(db: Sql, a: Archive, previous?: Awaited<ReturnT
     const table = 'datara."' + n + '"';
     const old = new Map((previous ? rows(previous.archive,n) : []).map((v,i) => [id(n,v),{v,i}]));
     const current = rows(a,n);
+    const moved: string[] = [], positions: number[] = [];
     for (let i=0;i<current.length;i++) {
       const v = current[i], key = id(n,v), before = old.get(key);
       old.delete(key);
       if (before && isDeepStrictEqual(before.v,v)) {
-        if (before.i !== i) await db.query('update '+table+' set position=$1 where id=$2',[i,key]);
+        if (before.i !== i) { moved.push(key); positions.push(i); }
         continue;
       }
       await db.query('insert into '+table+'(id,position,payload) values ($1,$2,$3::jsonb)' +
         (previous ? ' on conflict(id) do update set position=excluded.position,payload=excluded.payload' : ''),
         [key,i,JSON.stringify(v)]);
     }
+    if (moved.length) await db.query('update '+table+' as t set position=m.pos from ' +
+      'unnest($1::text[], $2::integer[]) as m(id,pos) where t.id=m.id',[moved,positions]);
     if (old.size) await db.query('delete from '+table+' where id=any($1::text[])',[[...old.keys()]]);
   }
 }

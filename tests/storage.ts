@@ -37,6 +37,10 @@ async function main(){
       throw Error('rollback test');
     }),/rollback test/);
     assert.deepEqual((await readState(pg)).archive,changed);
+    const reordered = structuredClone(changed);
+    reordered.store.reports.unshift({id:'first',title:'New report'});
+    await pg.transaction(async db=>writeState(db,reordered,await readState(db)));
+    assert.deepEqual((await readState(pg)).archive,reordered);
     console.log('Archive, PostgreSQL import, verification, rollback and conflict tests passed.');
   } finally {await pg.close();}
 }

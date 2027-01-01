@@ -1,3 +1,5 @@
+import { parseUploadedFile } from '../src/utils/fileParsers';
+import { nextRun, compileReports, scheduleConfig } from '../server/reports';
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -177,6 +179,30 @@ function makeSampleDataset(id: string, workspaceId: string, name: string, ownerI
 }
 
 async function runTests(): Promise<void> {
+  const csv = (value:string)=>parseUploadedFile(new File([value],'test.csv'));
+  const large = await csv('x,x,x_2\n'+'abc,2,3\n'.repeat(100000));
+  assert.equal(large.rows.length,100000);
+  assert.deepEqual(Object.values(large.rows[99999]),['abc','2','3']);
+  const multiline = await csv('a,b\n"'+ 'x'.repeat(262144)+'\ny",2');
+  assert.equal(multiline.rows[0].b,'2');
+  await assert.rejects(csv('x\n'+'1\n'.repeat(100001)),/100,000/);
+  await assert.rejects(csv('a,b\n1,2\n3,4,5'),/fields/);
+  await assert.rejects(csv('a,b\n1,"2'),/parse error/);
+  await assert.rejects(parseUploadedFile(new File(['[{"a":1},null]'],'test.json')),/object/);
+  const jan = new Date('2024-01-31T13:00:00Z');
+  assert.equal(nextRun('Monthly',jan),'2024-02-01T00:00:00.000Z');
+  assert.equal(nextRun('Weekly',jan),'2024-02-05T00:00:00.000Z');
+  const config = scheduleConfig({id:'s',workspaceId:'a',datasetId:'d',enabled:true,automatic:true,
+    frequency:'Daily',reportTitle:'Sample'} as any,undefined,jan);
+  const state = {datasets:[{id:'d',workspaceId:'b'} as Dataset],reports:[],notifications:[],kpis:[],scheduledReports:[config]};
+  const later = new Date('2024-02-08T01:00:00Z');
+  const caughtUp = compileReports(state,later);
+  assert.equal(caughtUp.scheduledReports[0].lastRunStatus,'Failed');
+  assert.equal(caughtUp.scheduledReports[0].executionHistory.length,1);
+  assert.equal(caughtUp.reports.length,0);
+  assert.equal(compileReports(caughtUp,later),caughtUp);
+  assert.equal(scheduleConfig({...config,enabled:false},config,jan).nextRunAt,undefined);
+  console.log('Import boundaries and schedule checks passed.');
   const tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'datara-verify-'));
   let child: ChildProcess | null = null;
   const serverStderr: string[] = [];
@@ -192,7 +218,7 @@ async function runTests(): Promise<void> {
         env: {
           ...process.env,
           PORT: String(port),
-          NODE_ENV: 'production', DATABASE_PROVIDER:'json', DATARA_INIT_EMPTY:'true',
+          NODE_ENV: 'production', DATARA_EXTERNAL_AI:'false', GEMINI_API_KEY:'', SMTP_WEBHOOK_URL:'', DATABASE_PROVIDER:'json', DATARA_INIT_EMPTY:'true',
           DATARA_DATA_DIR: tempDataDir,
           DATA_ENCRYPTION_KEY: TEST_ENCRYPTION_KEY,
           PLATFORM_OWNER_EMAIL: OWNER_EMAIL,
@@ -386,6 +412,26 @@ async function runTests(): Promise<void> {
       method:'POST',token:tokenA,body:{dashboards:[],syncVersions:uploadRes.data.bundle.syncVersions}
     });
     assert.equal(stale.status,409);
+    const postLocal = (path:string,body:object) => apiReq<any>(path,{method:'POST',token:tokenA,body});
+    const scope = {workspaceId:wsIdA,datasetId:dsA.id};
+    const schedule = {...scope,id:'sched',reportTitle:'Test snapshot',frequency:'Daily',automatic:true,enabled:true};
+    const scheduled = await postLocal(`/api/workspace/${wsIdA}/sync`,{
+      scheduledReports:[schedule],syncVersions:syncRes.data.bundle.syncVersions});
+    assert.equal(scheduled.status,200);
+    const due = scheduled.data.bundle.scheduledReports[0].nextRunAt;
+    assert.ok(due);
+    const run = await postLocal(`/api/workspace/${wsIdA}/reports/sched/run`,{});
+    assert.equal(run.status,200);
+    assert.equal(run.data.bundle.scheduledReports[0].nextRunAt,due);
+    assert.equal(run.data.bundle.scheduledReports[0].executionHistory[0].status,'Success');
+    assert.match(run.data.bundle.reports[0].executiveSummary,/Quality score/);
+    const answer = await postLocal('/api/ai/analyst',{...scope,question:'Summarize data quality'});
+    assert.equal(answer.status,200);
+    assert.equal(answer.data.message.provenance.label,'Calculated by Datara');
+    const narrative = await postLocal('/api/ai/generate-story',{...scope,dashboardId:dashA.id});
+    assert.equal(narrative.status,200);
+    assert.equal(narrative.data.story.sections.length,6);
+    assert.ok(narrative.data.story.sections.every((section:any)=>section.content.trim()));
     const serverGeneratedToken = syncRes.data.bundle.dashboards[0].shareToken;
     assert.ok(serverGeneratedToken && serverGeneratedToken.length >= 24, 'Server must enforce strong shareToken');
 
@@ -768,7 +814,7 @@ async function runTests(): Promise<void> {
       env: {
         ...process.env,
         PORT: String(instanceBPort),
-        NODE_ENV: 'production', DATABASE_PROVIDER:'json', DATARA_INIT_EMPTY:'true',
+        NODE_ENV: 'production', DATARA_EXTERNAL_AI:'false', GEMINI_API_KEY:'', SMTP_WEBHOOK_URL:'', DATABASE_PROVIDER:'json', DATARA_INIT_EMPTY:'true',
         DATARA_DATA_DIR: instanceBDir,
         DATA_ENCRYPTION_KEY: TEST_ENCRYPTION_KEY,
         PLATFORM_OWNER_EMAIL: OWNER_EMAIL,

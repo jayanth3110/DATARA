@@ -131,6 +131,18 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
   return data as T;
 }
 
+function datasetPayload(dataset:Dataset, creating=false) {
+  const payload = {...dataset};
+  // The server restores missing originals from rows on creation.
+  if (creating && dataset.originalRows?.length === dataset.rows.length &&
+      dataset.rows.every((row,i)=>JSON.stringify(row) === JSON.stringify(dataset.originalRows[i]))) {
+    Reflect.deleteProperty(payload,'originalRows');
+  }
+  const body = JSON.stringify({dataset:payload});
+  if (new Blob([body]).size > 25 * 1024 * 1024) throw Error('Expanded dataset exceeds 25 MB. Split it before saving.');
+  return body;
+}
+
 export const dataraApi = {
   exportArchive: (password: string) => apiFetch<unknown>('/api/admin/export', {
     method: 'POST', body: JSON.stringify({password})
@@ -260,22 +272,25 @@ export const dataraApi = {
       method: 'DELETE',
     }).then((r) => r.bundle),
 
-  createDataset: (dataset: Dataset) =>
+  createDataset: async (dataset: Dataset) =>
     apiFetch<{ bundle: WorkspaceBundle }>('/api/datasets', {
       method: 'POST',
-      body: JSON.stringify({ dataset }),
+      body: datasetPayload(dataset,true),
     }).then((r) => r.bundle),
 
-  updateDataset: (dataset: Dataset) =>
+  updateDataset: async (dataset: Dataset) =>
     apiFetch<{ bundle: WorkspaceBundle }>(`/api/datasets/${dataset.id}`, {
       method: 'PUT',
-      body: JSON.stringify({ dataset }),
+      body: datasetPayload(dataset),
     }).then((r) => r.bundle),
 
   deleteDataset: (datasetId: string) =>
     apiFetch<{ bundle: WorkspaceBundle }>(`/api/datasets/${datasetId}`, {
       method: 'DELETE',
     }).then((r) => r.bundle),
+
+  runReport: (workspaceId: string, id: string) =>
+    apiFetch<{bundle:WorkspaceBundle}>(`/api/workspace/${encodeURIComponent(workspaceId)}/reports/${encodeURIComponent(id)}/run`,{method:'POST'}).then(r=>r.bundle),
 
   syncWorkspace: (workspaceId: string, payload: Partial<WorkspaceBundle>) =>
     apiFetch<{ bundle: WorkspaceBundle }>(`/api/workspace/${workspaceId}/sync`, {

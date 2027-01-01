@@ -17,26 +17,28 @@ export interface ParsedWorkbookPreview {
 const MAX_FILE_SIZE = 15 * 1024 * 1024; // 15 MB
 
 const UNSAFE_COLUMN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-const MAX_PARSED_ROWS = 50000;
+const MAX_PARSED_ROWS = 100000;
 
 function deduplicateHeaders(rawHeaders: string[]): string[] {
-  const seen = new Map<string, number>();
+  const seen = new Set<string>();
+  if (rawHeaders.some(h=>UNSAFE_COLUMN_KEYS.has(h.trim()))) throw Error('Rename reserved column names before importing.');
   return rawHeaders
     .filter((h) => !UNSAFE_COLUMN_KEYS.has(String(h ?? '').trim()))
     .map((h, idx) => {
       const clean = (h ?? '').toString().trim() || `Column_${idx + 1}`;
-      const count = seen.get(clean) ?? 0;
-      seen.set(clean, count + 1);
-      return count === 0 ? clean : `${clean}_${count + 1}`;
+      let candidate = clean, suffix = 2;
+      while (seen.has(candidate)) candidate = clean + '_' + suffix++;
+      seen.add(candidate);
+      return candidate;
     });
 }
 
 function normalizeRows(rawObjects: Record<string, unknown>[], rawHeaders: string[]): { headers: string[]; rows: DataRow[] } {
   if (rawObjects.length > MAX_PARSED_ROWS || rawHeaders.length > 200) {
-    throw new Error('Import exceeds 50,000 rows or 200 columns. Split the file to avoid losing data.');
+    throw new Error('Import exceeds 100,000 rows or 200 columns. Split the file to avoid losing data.');
   }
   const safeRawHeaders = rawHeaders.filter((h) => !UNSAFE_COLUMN_KEYS.has(String(h ?? '').trim())).slice(0, 200);
-  const headers = deduplicateHeaders(safeRawHeaders);
+  const headers = deduplicateHeaders(rawHeaders);
   const rows: DataRow[] = rawObjects
     .filter((obj) => Object.values(obj).some((v) => v !== null && v !== undefined && String(v).trim() !== ''))
     .map((obj) => {
@@ -72,19 +74,31 @@ export async function parseUploadedFile(file: File, requestedSheet?: string): Pr
 
   if (ext === 'csv') {
     const text = await file.text();
-    const parsed = Papa.parse<Record<string, unknown>>(text, {
-      header: true,
-      skipEmptyLines: true,
-      dynamicTyping: false,
-    });
-    if (parsed.errors.length > 0 && parsed.data.length === 0) {
-      throw new Error(`CSV parse error: ${parsed.errors[0].message}`);
-    }
-    const rawHeaders = parsed.meta.fields ?? [];
-    if (!rawHeaders.length || !parsed.data.length) {
-      throw new Error('The CSV file contains no usable headers or data rows.');
-    }
-    const { headers, rows } = normalizeRows(parsed.data, rawHeaders);
+    let headers:string[] = [];
+    const rows:DataRow[] = [];
+    // Decode UTF-8 once, then parse in bounded chunks so split characters and quoted newlines survive.
+    const config = {
+      chunkSize: 256 * 1024,
+      skipEmptyLines: 'greedy',
+      chunk(result:Papa.ParseResult<string[]>) {
+        const error = result.errors.find(e=>e.code !== 'UndetectableDelimiter');
+        if (error) throw Error('CSV parse error: ' + error.message);
+        for (const cells of result.data) {
+          if (!headers.length) {
+            if (cells.length > 200) throw Error('CSV exceeds 200 columns. Split the file.');
+            headers = deduplicateHeaders(cells);
+            continue;
+          }
+          if (cells.length !== headers.length) throw Error('CSV record ' + (rows.length+2) + ' has ' +
+            cells.length + ' fields. Expected ' + headers.length + '. Check delimiters and quotes.');
+          if (rows.length >= MAX_PARSED_ROWS) throw Error('CSV exceeds 100,000 rows. Split the file.');
+          const row:DataRow = {};
+          headers.forEach((key,i)=>{ row[key] = cells[i] === '' ? null : cells[i]; });
+          rows.push(row);
+        }
+      },
+    } as const;
+    Papa.parse<string[]>(text,config);
     if (!rows.length) throw new Error('The CSV file contains no non-empty rows.');
     return {
       fileName: file.name,
@@ -116,12 +130,13 @@ export async function parseUploadedFile(file: File, requestedSheet?: string): Pr
     }
     const keySet = new Set<string>();
     for (const item of records) {
-      if (typeof item === 'object' && item !== null) {
-        Object.keys(item).forEach((k) => keySet.add(k));
-      }
+      if (!item || typeof item !== 'object' || Array.isArray(item)) throw Error('Each JSON row must be an object.');
+      if (Object.values(item).some(v=>v !== null && typeof v === 'object')) throw Error('Flatten nested JSON values before importing.');
+      Object.keys(item).forEach((k) => keySet.add(k));
     }
     const rawHeaders = Array.from(keySet);
     const { headers, rows } = normalizeRows(records as Record<string, unknown>[], rawHeaders);
+    if (!rows.length) throw Error('No non-empty JSON rows.');
     return {
       fileName: file.name,
       fileFormat: 'json',

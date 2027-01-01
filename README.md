@@ -1,6 +1,6 @@
 # Datara
 
-**Storage setup** ? Read [Backup and Supabase cutover](MIGRATION.md) before starting. New JSON installations require an explicit one-time `DATARA_INIT_EMPTY=true`. Keep it disabled for existing installations.
+**Storage setup** Read [Backup and Supabase cutover](MIGRATION.md) before starting. New JSON installations require an explicit one-time `DATARA_INIT_EMPTY=true`. Keep it disabled for existing installations.
 
 **AI-Assisted Business Intelligence & Deterministic Data Analytics SaaS**
 
@@ -28,7 +28,7 @@ Many analytics tools delegate numerical calculations directly to large language 
 ## Key Features
 
 ### Data Foundation
-- **Multi-Format Ingestion:** Parses `.csv` (PapaParse), `.xlsx` / `.xls` multi-sheet workbooks (SheetJS `xlsx`), and structured `.json` arrays (up to 15 MB / 50,000 rows per upload in the client parser, with 100,000-row sanitization on the backend).
+- **Multi-Format Ingestion:** Parses `.csv` (PapaParse), `.xlsx` / `.xls` multi-sheet workbooks (SheetJS `xlsx`), and structured `.json` arrays (up to 15 MB, 100,000 rows and 200 columns per file, subject to a 25 MB expanded request limit).
 - **Schema & Type Inference:** Automatically detects `number`, `string`, `date`, and `boolean` columns, deduplicates headers, and strips prototype-pollution keys (`__proto__`, `constructor`, `prototype`).
 - **Automated Profiling & Data Quality Scoring:** Computes column-level distributions (min, max, mean, median, standard deviation, variance, Q1/Q3, histograms, categorical top/bottom values, date ranges) and a weighted 5-dimension Data Quality score (`completeness`, `validity`, `consistency`, `uniqueness`, `freshness`).
 - **Non-Destructive Data Cleaning:** Preserves original dataset snapshots (`originalRows` / `originalColumns`) alongside cleaned views (`cleanedRows`) with a recorded operation log (`fill_missing`, `remove_duplicates`, `trim_whitespace`, `standardize_case`, `rename_column`, `cast_type`, `remove_empty_rows`, `remove_empty_columns`, `normalize_dates`, `filter_rows`).
@@ -44,7 +44,7 @@ Many analytics tools delegate numerical calculations directly to large language 
   - What-If scenario simulator and segment/period comparison tools.
 
 ### Executive Reporting, Workspaces & Governance
-- **Executive Story & Exports:** Generates 6-section executive dashboard narratives (`Executive Summary`, `What Happened`, `Key Drivers`, `Risks & Anomalies`, `Outlook`, `Recommended Actions`), exports formula-injection-safe (`CWE-1236`) CSV/XLSX/JSON files, generates multi-page executive PDF reports via `jsPDF`, and stores scheduled report configurations.
+- **Executive Story & Exports:** Generates 6-section executive dashboard narratives (`Executive Summary`, `What Happened`, `Key Drivers`, `Risks & Anomalies`, `Outlook`, `Recommended Actions`), exports formula-injection-safe (`CWE-1236`) CSV/XLSX/JSON files, generates multi-page executive PDF reports via `jsPDF`, and runs scheduled reports in the app.
 - **Multi-User Workspaces & RBAC:** Enforces workspace membership and roles (`OWNER`, `ADMIN`, `EDITOR`, `VIEWER`), invitation token workflows, workspace plan quotas (`Free`, `Pro`, `Business`), and strictly isolated read-only Demo Mode (`ws_datara_exec`).
 - **Personalized Session Greetings:** Greets authenticated users using their configured IANA timezone (`Good morning`, `Good afternoon`, `Good evening`) and detects first-time onboarding vs returning sessions.
 - **Platform Owner Governance Console:** Backend-authorized admin view for user/workspace inventory, read-only dashboard inspection, account suspension/activation, encrypted backup creation/verification/restore, immutable audit logs, and sanitized server error logs.
@@ -169,7 +169,7 @@ Verified from `package.json` and source files:
 ### Prerequisites
 - **Node.js** `20+` (recommended `22+`; `@types/node` targets `^22.14.0`)
 - **Package manager:** **Bun** (lockfile `bun.lock` is committed) or **npm**
-- A **Google Gemini API key** (optional for core deterministic BI, required for AI Analyst commentary and AI Executive Stories)
+- A **Google Gemini API key** (optional for remote narratives only)
 
 ### 1. Clone the Repository
 
@@ -220,7 +220,7 @@ This runs `tsx server.ts`, starting the Express API and Vite middleware together
 
 | Variable | Requirement | Purpose & Behavior |
 |---|---|---|
-| `GEMINI_API_KEY` | **Required for AI features** *(Optional for deterministic BI)* | Enables server-side Gemini calls (`@google/genai`) for AI Data Analyst narratives, anomaly explanations, and Executive Stories. Never exposed to browser bundles. If unset or set to `MY_GEMINI_API_KEY`, deterministic analytics continue working and AI requests surface a configuration warning. |
+| `GEMINI_API_KEY` | Optional with `DATARA_EXTERNAL_AI=true` | Enables server-side Gemini calls (`@google/genai`) for AI Data Analyst narratives, anomaly explanations, and Executive Stories. Never exposed to browser bundles. If unset or set to `MY_GEMINI_API_KEY`, deterministic analytics continue working and AI requests surface a configuration warning. |
 | `APP_URL` | **Injected in AI Studio / Optional locally** | Hosting URL where the applet runs (injected automatically by AI Studio / Cloud Run). |
 | `PLATFORM_OWNER_EMAIL` | **Optional (Recommended for production)** | Email address automatically granted `PLATFORM_OWNER` privileges for the global Admin Console. If omitted, a first claim requires PLATFORM_OWNER_SETUP_KEY. |
 | `DATA_ENCRYPTION_KEY` | **Recommended for production** *(Optional locally)* | Secret string of **16+ characters** (recommended: 32 random bytes / 64 hex chars via `openssl rand -hex 32`), derived via `scrypt` into a 256-bit AES-256-GCM key. Encrypts `datara-store.json`, `datara-sessions.json`, and `*.enc.json` backups at rest. Legacy plaintext stores auto-encrypt on startup once configured. |
@@ -310,7 +310,7 @@ Datara is structured for **Google AI Studio / Cloud Run** or any Node.js contain
    ```
    (`npm start` runs `tsx server.ts`, serving both `/api/*` and the static `dist/` SPA on `0.0.0.0:${PORT}`.)
 3. **Configure Secrets (AI Studio Secrets / Cloud Run Env Vars):**
-   - Set `GEMINI_API_KEY`, `DATA_ENCRYPTION_KEY`, and `PLATFORM_OWNER_EMAIL`.
+   - Set `DATA_ENCRYPTION_KEY` and `PLATFORM_OWNER_EMAIL`. Leave `DATARA_EXTERNAL_AI=false` for local calculations.
    - Leave `SMTP_WEBHOOK_URL` unset unless you connect an HTTPS email webhook for OTP login.
 4. **Health Check:**
    - Query `GET /api/health` to verify `{ ok: true, encryptionAtRest, otpEmailAvailable, platformOwnerConfigured, aiConfigured }` without exposing secret values.
@@ -339,12 +339,20 @@ Datara is an active full-stack BI & analytics application with a working React 1
 
 ### Planned
 - [ ] Move remaining in-memory OTP and login throttling state to shared storage before multi-instance scaling
-- [ ] Background job execution for scheduled report email delivery (scheduled configurations are currently stored in-app)
-- [ ] Streaming / chunked ingestion for datasets exceeding current 15 MB / 50,000-row upload limits
+- [ ] Optional email delivery for scheduled reports
+- [ ] File streaming beyond the 15 MB input limit
 - [ ] Additional SSO / OAuth login providers
 - [ ] Repository `LICENSE` selection and automated CI workflow
 
 ---
+
+## Local operation
+
+Keep `DATARA_EXTERNAL_AI=false` for local analyst answers, anomaly explanations and six-section stories. Only enable remote narratives after reviewing provider charges and data sharing. Leave the optional SMTP webhook unset to avoid outbound email.
+
+New schedules run at midnight UTC daily, on Mondays or on the first of the month. Existing manual schedules require **Enable**. The server checks once per minute while running. After downtime it produces one current snapshot per overdue schedule. **Run Now** leaves the next run unchanged. Reports and notifications stay in the workspace. Pause schedules when you no longer need new snapshots.
+
+The CSV reader decodes the file into memory and parses the text in chunks. Check the preview before saving. Split files that exceed the input, row, column or expanded request limit. Flatten nested JSON before importing. A dataset import is separate from restoring a complete database. Follow [the recovery guide](MIGRATION.md) for full archives.
 
 ## Contributing
 
@@ -355,6 +363,7 @@ Datara is an active full-stack BI & analytics application with a working React 1
    ```bash
    npm run lint
    npm test
+   npm run test:storage
    npm run build
    ```
 5. Do not commit `.env` files, API keys, or contents of `data/`.

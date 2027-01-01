@@ -6,6 +6,8 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
+    // The legacy public folder contains only unreferenced AI Studio paste notes.
+    publicDir: false as const,
     plugins: [
       react(),
       tailwindcss(),
@@ -42,12 +44,17 @@ export default defineConfig(() => {
             if (id.includes('/jspdf/')) return 'vendor-pdf';
             if (id.includes('/papaparse/')) return 'vendor-csv';
             if (id.includes('/lucide-react/') || id.includes('/motion/')) return 'vendor-ui';
-            return 'vendor';
+            return undefined;
           },
         },
       },
     },
     server: {
+      fs: {
+        deny: ['.env', '.env.*', '*.{crt,pem}', '**/.git/**', '**/data/**',
+          '**/public/assets/aistudio/**', '**/recovery-local/**', '**/datara*.json*', '**/*.enc.json', '**/*.zip', '**/*.dump', '**/*.sql',
+          ...(process.env.DATARA_DATA_DIR ? [path.resolve(process.env.DATARA_DATA_DIR).replaceAll('\\','/') + '/**'] : [])],
+      },
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',

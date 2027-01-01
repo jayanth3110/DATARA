@@ -295,7 +295,7 @@ export const AnomaliesRecommendationsView: React.FC<AnomaliesRecommendationsView
                       className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 whitespace-nowrap cursor-pointer"
                     >
                       <Sparkles className="w-3 h-3" />
-                      {explainingId === anom.id ? 'Analyzing…' : 'Explain with AI'}
+                      {explainingId === anom.id ? 'Analyzing…' : 'Explain anomaly'}
                     </button>
                     <button
                       type="button"
@@ -320,7 +320,7 @@ export const AnomaliesRecommendationsView: React.FC<AnomaliesRecommendationsView
 
                 {anom.aiExplanation && (
                   <div className="border-t border-slate-200 pt-3 text-xs text-slate-700 leading-relaxed">
-                    <span className="text-emerald-700 font-semibold mr-2">AI Interpretation:</span>
+                    <span className="text-emerald-700 font-semibold mr-2">Explanation</span>
                     {anom.aiExplanation}
                   </div>
                 )}
